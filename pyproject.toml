@@ -1,0 +1,53 @@
+[tool.poetry]
+name = "overleaf-mcp"
+version = "0.1.0"
+description = "MCP server that lets an AI agent read, edit, compile, and screenshot an Overleaf project as a live collaborator."
+authors = ["Ayoub G. <develop@ayghri.me>"]
+license = "MIT"
+readme = "README.md"
+homepage = "https://github.com/ayghri/overleaf-mcp"
+repository = "https://github.com/ayghri/overleaf-mcp"
+keywords = ["mcp", "overleaf", "latex", "llm", "agent", "model-context-protocol"]
+packages = [{ include = "overleaf_mcp" }]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Topic :: Text Processing :: Markup :: LaTeX",
+    "Topic :: Scientific/Engineering",
+    "Operating System :: OS Independent",
+]
+
+[tool.poetry.urls]
+"Issues" = "https://github.com/ayghri/overleaf-mcp/issues"
+
+[tool.poetry.dependencies]
+python = "^3.11"
+mcp = { version = ">=1.2.0", extras = ["cli"] }   # MCP server SDK (FastMCP)
+httpx = ">=0.27"                                   # compile / logs / pdf / project list
+pymupdf = ">=1.24"                                 # render PDF pages to PNG
+python-dotenv = ">=1.0"                            # .env loading
+websocket-client = ">=1.7"                         # Socket.IO 0.9 realtime channel
+# Optional: only the headed login (overleaf-mcp-login) needs a browser. The
+# server never imports it. Install with:  pip install 'overleaf-mcp[login]'
+playwright = { version = ">=1.40", optional = true }
+
+[tool.poetry.extras]
+login = ["playwright"]
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0"                                   # unit tests (see tests/)
+
+[tool.poetry.scripts]
+overleaf-mcp = "overleaf_mcp.server:main"
+overleaf-mcp-login = "overleaf_mcp.auth:login_cli"
+
+[build-system]
+requires = ["poetry-core>=1.8"]
+build-backend = "poetry.core.masonry.api"
+
+[tool.ruff]
+line-length = 100
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

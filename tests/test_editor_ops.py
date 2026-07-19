@@ -1,0 +1,139 @@
+"""Unit tests for the pure OT/cursor/diff helpers in overleaf_mcp.editor.
+
+These functions carry the correctness-critical logic (anchoring the cursor
+through concurrent edits, turning a rewrite into a minimal op) and have no I/O,
+so they are the natural regression surface. Reference for contributors: keep
+these green, and add a case here when you touch the ops layer.
+"""
+
+import random
+
+import pytest
+
+from overleaf_mcp.editor import (
+    _apply_text_ops,
+    _clamp_span,
+    _diff_to_ops,
+    _find_nth,
+    _find_nth_from,
+    _offset_to_rowcol,
+    _rowcol_to_offset,
+    _transform_offset,
+)
+
+
+# ---------- _apply_text_ops ----------
+
+def test_apply_text_ops_insert_then_delete():
+    assert _apply_text_ops("hello", [{"p": 5, "i": " world"}]) == "hello world"
+    assert _apply_text_ops("hello world", [{"p": 5, "d": " world"}]) == "hello"
+
+
+def test_apply_text_ops_compound_left_to_right():
+    # Ops apply in order; each position indexes the doc as it stands then.
+    ops = [{"p": 0, "d": "ab"}, {"p": 0, "i": "XY"}]
+    assert _apply_text_ops("abcd", ops) == "XYcd"
+
+
+# ---------- _transform_offset (the anchoring invariant) ----------
+
+@pytest.mark.parametrize("offset,op,expected", [
+    (10, {"p": 5, "i": "abc"}, 13),    # insert strictly before -> shift right
+    (10, {"p": 10, "i": "abc"}, 13),   # insert at the cursor -> shift right
+    (10, {"p": 11, "i": "abc"}, 10),   # insert after -> unaffected
+    (10, {"p": 2, "d": "abc"}, 7),     # delete fully before -> shift left
+    (10, {"p": 8, "d": "abc"}, 8),     # delete straddling -> clamp to delete start
+    (10, {"p": 12, "d": "abc"}, 10),   # delete after -> unaffected
+])
+def test_transform_offset_single(offset, op, expected):
+    assert _transform_offset(offset, [op]) == expected
+
+
+def test_transform_offset_matches_real_edit():
+    # Anchoring a caret to a word survives an unrelated insert above it.
+    text = "line one\nCARET here\n"
+    caret = text.index("CARET")
+    op = {"p": 0, "i": "NEW FIRST LINE\n"}
+    moved = _transform_offset(caret, [op])
+    assert _apply_text_ops(text, [op])[moved:moved + 5] == "CARET"
+
+
+# ---------- offset <-> (row, col) round trip ----------
+
+@pytest.mark.parametrize("lines", [
+    ["abc", "de", "", "fghi"],
+    ["single"],
+    ["", ""],
+])
+def test_offset_rowcol_roundtrip(lines):
+    text = "\n".join(lines)
+    for offset in range(len(text) + 1):
+        row, col = _offset_to_rowcol(lines, offset)
+        assert _rowcol_to_offset(lines, row, col) == offset
+
+
+# ---------- _find_nth ----------
+
+def test_find_nth():
+    text = "a.b.a.b"
+    assert _find_nth(text, "a", 1) == 0
+    assert _find_nth(text, "a", 2) == 4
+    assert _find_nth(text, "a", 3) == -1
+    assert _find_nth(text, "x", 1) == -1
+    assert _find_nth(text, "a", 0) == 0  # clamped to nth>=1
+
+
+def test_find_nth_from_searches_forward():
+    # Regression for the select_to_text backward-selection bug: a match must be
+    # found at/after the cursor, never an earlier global occurrence.
+    text = "END ... cursor ... END ... END"
+    cursor = text.index("cursor")
+    # First END is BEFORE the cursor; forward search must skip it.
+    assert _find_nth_from(text, "END", 1, cursor) == text.index("END", cursor)
+    assert _find_nth_from(text, "END", 1, cursor) > cursor
+    # nth counts occurrences at/after start.
+    first_after = text.index("END", cursor)
+    assert _find_nth_from(text, "END", 2, cursor) == text.index("END", first_after + 1)
+    # No occurrence at/after start -> -1 (even though one exists earlier).
+    assert _find_nth_from(text, "END", 1, len(text)) == -1
+    assert _find_nth_from("END nothing-after", "END", 1, 5) == -1
+
+
+def test_find_nth_from_start_zero_matches_find_nth():
+    text = "a.b.a.b"
+    for nth in (1, 2, 3):
+        assert _find_nth_from(text, "a", nth, 0) == _find_nth(text, "a", nth)
+
+
+# ---------- _clamp_span ----------
+
+def test_clamp_span_orders_and_bounds():
+    assert _clamp_span(5, 2, 10) == (2, 5)
+    assert _clamp_span(-3, 20, 10) == (0, 10)
+    assert _clamp_span(4, 4, 10) == (4, 4)
+
+
+# ---------- _diff_to_ops (rewrite -> minimal op) ----------
+
+@pytest.mark.parametrize("old,new", [
+    ("hello world", "hello brave world"),   # insert
+    ("hello world", "hello"),               # delete
+    ("the quick brown fox", "the slow red fox"),  # replaces
+    ("", "fresh"),                          # from empty
+    ("gone", ""),                           # to empty
+    ("same", "same"),                       # no change -> no ops
+])
+def test_diff_to_ops_roundtrip(old, new):
+    ops = _diff_to_ops(old, new)
+    assert _apply_text_ops(old, ops) == new
+    if old == new:
+        assert ops == []
+
+
+def test_diff_to_ops_fuzz_roundtrip():
+    rng = random.Random(1234)  # seeded: deterministic
+    alphabet = "abc \n"
+    for _ in range(500):
+        old = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+        new = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
+        assert _apply_text_ops(old, _diff_to_ops(old, new)) == new

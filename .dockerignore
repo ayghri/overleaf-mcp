@@ -1,0 +1,25 @@
+# Keep the build context small — only pyproject/README/LICENSE/overleaf_mcp are
+# COPYed, but excluding these avoids shipping them into the context at all.
+.git
+.gitignore
+.dockerignore
+Dockerfile
+tests/
+docs/
+.claude/
+.env
+.env.example
+.envrc
+run_mcp.sh
+notes.md
+TASK.md
+scratch/
+dist/
+build/
+*.egg-info/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.png
