@@ -17,23 +17,25 @@ ops are inserts {"p": pos, "i": str} and deletes {"p": pos, "d": str}.
 """
 
 import contextlib
-import json
 import secrets
 import threading
 
 from .config import Config
 from .session import OverleafSession
 from .socketio import SocketIOClient
-from .textops import (
-    apply_text_ops,
-    clamp_span,
-    diff_to_ops,
-    find_nth,
-    find_nth_from,
-    offset_to_rowcol,
-    rowcol_to_offset,
-    transform_offset,
-)
+from .socketio import wire_json
+from .textops import apply_text_ops
+from .textops import clamp_span
+from .textops import diff_to_ops
+from .textops import find_nth
+from .textops import find_nth_from
+from .textops import offset_to_rowcol
+from .textops import ops_from_utf16
+from .textops import ops_to_utf16
+from .textops import py_index_to_utf16
+from .textops import rowcol_to_offset
+from .textops import transform_offset
+from .textops import utf16_index_to_py
 
 # File-tree mutation broadcasts we track to keep list_files current.
 _FILETREE_EVENTS = frozenset(
@@ -155,15 +157,15 @@ class OverleafEditor(SocketIOClient):
             self._flag_resync(doc_id)
             return
         try:
-            text = apply_text_ops(
-                "\n".join(cache["lines"]), update.get("op", [])
-            )
+            old_text = "\n".join(cache["lines"])
+            local_ops = ops_from_utf16(old_text, update.get("op", []))
+            text = apply_text_ops(old_text, local_ops)
         except Exception:
             self._flag_resync(doc_id)
             return
         cache["lines"] = text.split("\n")
         cache["version"] += 1
-        self._transform_cursor(doc_id, update.get("op", []))
+        self._transform_cursor(doc_id, local_ops)
         self._notify_change()
 
     def _flag_resync(self, doc_id: str) -> None:
@@ -308,15 +310,16 @@ class OverleafEditor(SocketIOClient):
         if lines is None:
             return
         row, column = offset_to_rowcol(lines, cursor["head"])
+        wire_column = py_index_to_utf16(lines[row], column)
         self._send_raw(
             "5:::"
-            + json.dumps(
+            + wire_json(
                 {
                     "name": "clientTracking.updatePosition",
                     "args": [
                         {
                             "row": row,
-                            "column": column,
+                            "column": wire_column,
                             "doc_id": cursor["doc_id"],
                         }
                     ],
@@ -400,7 +403,8 @@ class OverleafEditor(SocketIOClient):
 
         def summarize(change: dict) -> dict:
             op = change.get("op", {})
-            position = op.get("p", 0)
+            wire_position = op.get("p", 0)
+            position = utf16_index_to_py(text, wire_position)
             if "i" in op:
                 kind, content = "insert", op["i"]
             elif "d" in op:
@@ -417,6 +421,7 @@ class OverleafEditor(SocketIOClient):
             if full:
                 metadata = change.get("metadata", {})
                 entry["position"] = position
+                entry["wire_position"] = wire_position
                 entry["author_id"] = metadata.get("user_id")
                 entry["ts"] = metadata.get("ts")
             return entry
@@ -432,14 +437,16 @@ class OverleafEditor(SocketIOClient):
 
     def _change_op(self, path: str, change_id: str) -> tuple[str, int, dict]:
         """Return (doc_id, version, op) for a pending change, or raise if missing."""
-        doc_id, _, version, ranges = self.doc_state(path, with_ranges=True)
+        doc_id, lines, version, ranges = self.doc_state(path, with_ranges=True)
         change = next(
             (c for c in ranges.get("changes", []) if c.get("id") == change_id),
             None,
         )
         if change is None:
             raise EditorError(f"no pending change {change_id!r} in {path}")
-        return doc_id, version, change.get("op", {})
+        op = dict(change.get("op", {}))
+        op["p"] = utf16_index_to_py("\n".join(lines), op.get("p", 0))
+        return doc_id, version, op
 
     def undo_change(
         self, path: str, change_id: str, expect_chars: int | None = None
@@ -521,11 +528,13 @@ class OverleafEditor(SocketIOClient):
 
     def _find_insertion_id(self, path: str, position: int, text: str) -> str | None:
         """Live change id of the tracked insertion of `text` at `position`."""
-        _, _, _, ranges = self.doc_state(path, with_ranges=True)
+        _, lines, _, ranges = self.doc_state(path, with_ranges=True)
+        doc_text = "\n".join(lines or [])
         changes = ranges.get("changes", [])
         for change in changes:  # prefer an exact position + text match
             op = change.get("op", {})
-            if op.get("i") == text and op.get("p") == position:
+            live_position = utf16_index_to_py(doc_text, op.get("p", 0))
+            if op.get("i") == text and live_position == position:
                 return change.get("id")
         for change in changes:  # fall back to text (position may have drifted)
             if change.get("op", {}).get("i") == text:
@@ -764,9 +773,21 @@ class OverleafEditor(SocketIOClient):
         make the op tracked regardless of the account's permission level, so even
         an account that *could* write directly still only ever suggests.
         """
+        for op in ops:
+            inserted = op.get("i", "")
+            if any(ord(char) > 0xFFFF for char in inserted):
+                raise EditorError(
+                    "Overleaf's legacy ShareJS endpoint cannot preserve non-BMP "
+                    "characters such as emoji in source edits. Remove or replace "
+                    "the character before retrying."
+                )
+        lines = self._lines_for(doc_id)
+        if lines is None:
+            raise EditorError(f"document {doc_id!r} is not joined")
+        wire_ops = ops_to_utf16("\n".join(lines), ops)
         update = {
             "doc": doc_id,
-            "op": ops,
+            "op": wire_ops,
             "v": version,
             "meta": {"tc": secrets.token_hex(9)},
         }

@@ -6,7 +6,8 @@ it or leaks sensitive data (project ids, document content).
 
 from urllib.parse import quote
 
-from overleaf_mcp.github import ISSUE_REPO, build_issue
+from overleaf_mcp.github import ISSUE_REPO
+from overleaf_mcp.github import build_issue
 
 
 def _issue(**kw):

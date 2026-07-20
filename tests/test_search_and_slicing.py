@@ -8,7 +8,8 @@ _select_lines, the whole-file vs range slicer behind read_file.
 
 import pytest
 
-from overleaf_mcp.client import OverleafClient, _select_lines
+from overleaf_mcp.client import OverleafClient
+from overleaf_mcp.client import _select_lines
 
 
 class _StubEditor:
@@ -23,11 +24,11 @@ class _StubEditor:
 
     def entries(self):
         return [
-            {"path": "paper.tex", "type": "doc"},
-            {"path": "references.bib", "type": "doc"},
-            {"path": "sections/01_intro.tex", "type": "doc"},
-            {"path": "sections/02_method.tex", "type": "doc"},
-            {"path": "logo.png", "type": "binary"},
+            {"path": "paper.tex", "type": "doc", "id": "doc-1"},
+            {"path": "references.bib", "type": "doc", "id": "doc-2"},
+            {"path": "sections/01_intro.tex", "type": "doc", "id": "doc-3"},
+            {"path": "sections/02_method.tex", "type": "doc", "id": "doc-4"},
+            {"path": "logo.png", "type": "binary", "id": "file-1", "size": 42},
         ]
 
     def is_doc(self, path):
@@ -114,6 +115,13 @@ def test_no_match(client):
     assert res == {"query": "nonexistent-token", "count": 0, "truncated": False, "results": []}
 
 
+def test_list_files_hides_internal_ids_by_default(client):
+    compact = client.list_files()
+    assert all("id" not in entry for entry in compact)
+    assert compact[0] == {"path": "logo.png", "type": "binary", "size": 42}
+    assert client.list_files(detail=True)[0]["id"] == "file-1"
+
+
 # ---------- _select_lines ----------
 
 def test_select_lines_whole_file():
@@ -174,3 +182,20 @@ def test_read_file_explicit_range_bypasses_paging():
     lines = [f"L{i}" for i in range(_READ_PAGE_LINES + 50)]
     out = _read_client(lines).read_file("big.tex", start_line=5)
     assert "page" not in out and "truncated" not in out  # explicit -> full remainder
+
+
+def test_read_file_character_budget_has_lossless_continuation():
+    client = _read_client(["abcdef", "ghijkl"])
+    first = client.read_file("big.tex", max_chars=5)
+    assert first["content"] == "abcde"
+    assert first["truncated"] is True and first["next_char"] == 5
+    second = client.read_file("big.tex", max_chars=5, start_char=first["next_char"])
+    assert second["content"] == "f\nghi"
+    assert first["content"] + second["content"] == "abcdef\nghi"
+
+
+def test_read_file_rejects_mixed_line_and_character_offsets():
+    with pytest.raises(ValueError, match="cannot be combined"):
+        _read_client(["abc"]).read_file(
+            "big.tex", start_line=1, start_char=1, max_chars=1
+        )

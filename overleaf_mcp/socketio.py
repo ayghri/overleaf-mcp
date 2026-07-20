@@ -15,14 +15,49 @@ import threading
 import time
 from urllib.parse import urlparse
 
+from websocket import ABNF
 from websocket import create_connection
 
-from .session import AuthError, OverleafSession
-from .textops import ensure_utf8
+from .session import AuthError
+from .session import OverleafSession
 
 _FRAME_HEARTBEAT = "2"
 _FRAME_EVENT = "5"
 _FRAME_ACK = "6"
+
+
+def wire_json(value) -> str:
+    """Serializes compact JSON with real UTF-8 rather than surrogate escapes."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def decode_legacy_payload(value):
+    """Decodes Overleaf's legacy byte-string JSON values.
+
+    Socket.IO 0.9 carries application strings as UTF-8 bytes represented by
+    Latin-1 code points inside an otherwise valid JSON frame. Decode that layer
+    once after JSON parsing. Strings that are already Unicode, or are not a valid
+    UTF-8 byte sequence, are preserved.
+
+    Args:
+        value: Parsed JSON value containing dictionaries, lists, and scalars.
+
+    Returns:
+        The same structure with legacy string values decoded to Unicode.
+    """
+    if isinstance(value, str):
+        try:
+            return value.encode("latin-1").decode("utf-8")
+        except UnicodeError:
+            return value
+    if isinstance(value, list):
+        return [decode_legacy_payload(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            decode_legacy_payload(key): decode_legacy_payload(item)
+            for key, item in value.items()
+        }
+    return value
 
 
 class SocketIOError(RuntimeError):
@@ -104,9 +139,14 @@ class SocketIOClient:
     def _receive_frames(self) -> None:
         try:
             while not self._closed:
-                frame = self.ws.recv()
-                if frame:
-                    self._handle_frame(ensure_utf8(frame))
+                opcode, payload = self.ws.recv_data()
+                if opcode == ABNF.OPCODE_CLOSE:
+                    return
+                if opcode != ABNF.OPCODE_TEXT or not payload:
+                    continue
+                if not isinstance(payload, bytes):
+                    raise SocketIOError("websocket text payload was not bytes")
+                self._handle_frame(payload.decode("utf-8"))
         except Exception:
             pass  # Connection dropped; callers reconnect on next use.
 
@@ -119,7 +159,7 @@ class SocketIOClient:
         elif frame_type == _FRAME_EVENT:
             raw = remainder.split(":", 2)[-1]
             try:
-                message = json.loads(raw)
+                message = decode_legacy_payload(json.loads(raw))
             except json.JSONDecodeError:
                 return
             self._on_event(message.get("name"), message.get("args", []))
@@ -142,7 +182,9 @@ class SocketIOClient:
             return
         try:
             slot.payload = (
-                json.loads(raw_payload) if plus and raw_payload else [None]
+                decode_legacy_payload(json.loads(raw_payload))
+                if plus and raw_payload
+                else [None]
             )
         except json.JSONDecodeError:
             slot.payload = [None]
@@ -159,7 +201,7 @@ class SocketIOClient:
             self._ack_slots[message_id] = slot
         with self._send_lock:
             self.ws.send(
-                f"5:{message_id}+::" + json.dumps({"name": name, "args": args})
+                f"5:{message_id}+::" + wire_json({"name": name, "args": args})
             )
         if not slot.ready.wait(timeout):
             with self._lock:

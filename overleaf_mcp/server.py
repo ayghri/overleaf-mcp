@@ -15,31 +15,19 @@ import sys
 import time
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP, Image
+from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp import Image
 
 from . import __version__
 from .client import OverleafClient
 from .config import Config
-from .registry import AgentConflict, read_live_agents
+from .registry import AgentConflict
+from .registry import read_live_agents
 from .session import AuthError
 
-# Kept deliberately short: it is paid on every session. Details live in each
-# tool's docstring and in server_info.
-INSTRUCTIONS = """\
-Operate an Overleaf LaTeX project as a live collaborator. REVIEW MODE: every edit
-is a tracked-change SUGGESTION the owner accepts/rejects — never destructive.
-
-- Find with search (matching lines, not whole files), then read_file a range.
-- Edit by the CURSOR anchored to content, never line numbers: goto_text to place
-  it, then insert_at_cursor / (select_to_text + delete_selection) / the
-  line-offset ops; edit_file rewrites a whole doc. Revise your own suggestions via
-  list_changes + undo_change / revise_change (you cannot accept/reject).
-- Multi-agent: you have an agent id (whoami). Humans assign work in %%bot:/%%todo:
-  comment blocks; loop wait_for_command -> claim_command -> edit ->
-  complete_command, acting only on blocks for your id.
-"""
-
-mcp = FastMCP("overleaf", instructions=INSTRUCTIONS)
+# FastMCP's global instructions are repeated in every exported tool description
+# by some hosts. Keep the shared workflow in the single workflow_help tool instead.
+mcp = FastMCP("overleaf")
 
 _client: OverleafClient | None = None
 _config: Config | None = None  # set by main() from CLI args; None -> env defaults
@@ -63,9 +51,9 @@ def client() -> OverleafClient:
 # ---------- projects ----------
 
 @mcp.tool()
-def list_projects() -> list[dict]:
-    """List account projects (id, name, access_level, last_updated, active)."""
-    return client().list_projects()
+def list_projects(detail: bool = False) -> list[dict]:
+    """List projects. detail=True adds timestamps and archival state."""
+    return client().list_projects(detail)
 
 
 @mcp.tool()
@@ -83,9 +71,27 @@ def select_project(project_id: str) -> dict:
 # ---------- read / inspect ----------
 
 @mcp.tool()
-def list_files() -> list[dict]:
-    """List project files (path, type: 'doc' or 'binary')."""
-    return client().list_files()
+def list_files(detail: bool = False) -> list[dict]:
+    """List project paths and types. detail=True adds internal ids and sizes."""
+    return client().list_files(detail)
+
+
+@mcp.tool()
+def create_file(path: str) -> dict:
+    """Reviewer-safe file request. Never creates a file; tells the agent to ask
+    the project owner to create it in Overleaf."""
+    path = path.strip()
+    if not path:
+        raise ValueError("path must not be empty")
+    return {
+        "path": path,
+        "created": False,
+        "requires_owner_action": True,
+        "message": (
+            "Reviewer access cannot create project files. Ask the user to create "
+            f"an empty file named `{path}` in Overleaf, then retry after they confirm."
+        ),
+    }
 
 
 @mcp.tool()
@@ -95,11 +101,13 @@ def read_file(
     end_line: int | None = None,
     max_chars: int | None = None,
     page: int = 1,
+    start_char: int | None = None,
 ) -> dict:
-    """Read a doc (live state, does not move the cursor). By default it pages in
-    100-line pages — set `page` and follow next_page/total_pages. An explicit
-    start_line/end_line range or max_chars bypasses paging. Binary: metadata only."""
-    return client().read_file(path, start_line, end_line, max_chars, page)
+    """Read live text without moving the cursor. Defaults to 100-line pages;
+    bounded character reads return next_char for lossless continuation."""
+    return client().read_file(
+        path, start_line, end_line, max_chars, page, start_char
+    )
 
 
 @mcp.tool()
@@ -309,6 +317,23 @@ def screenshot(page: int = 1, dpi: int = 130, save_to_path: bool = False):
 
 
 # ---------- server / help ----------
+
+@mcp.tool()
+def workflow_help() -> dict:
+    """Read once before editing: reviewer-mode safety and the recommended workflow."""
+    return {
+        "mode": "review",
+        "rules": [
+            "Every source edit is a tracked suggestion pending owner acceptance.",
+            "Find text with search, read only the needed range, and anchor edits with goto_text.",
+            "Use list_changes with undo_change or revise_change to manage suggestions.",
+            "Reviewers cannot create files; call create_file to get the owner-action request.",
+            "For assigned task blocks: wait_for_command, claim_command, edit, complete_command.",
+            "Use clean=True for a full reference rebuild and detail=True only "
+            "when diagnostics are needed.",
+        ],
+    }
+
 
 @mcp.tool()
 def server_info() -> dict:

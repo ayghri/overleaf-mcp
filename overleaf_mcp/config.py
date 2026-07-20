@@ -19,10 +19,10 @@ working directory except an optional .env for local development.
 """
 
 import os
-import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
+import tomllib
 from dotenv import load_dotenv
 
 load_dotenv()  # convenience for local dev; absent in an installed deployment

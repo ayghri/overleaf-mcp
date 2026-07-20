@@ -6,56 +6,89 @@ so they are the natural regression surface. Reference for contributors: keep
 these green, and add a case here when you touch the ops layer.
 """
 
+import json
 import random
 
 import pytest
 
+from overleaf_mcp.editor import EditorError
 from overleaf_mcp.editor import OverleafEditor
-from overleaf_mcp.textops import (
-    apply_text_ops,
-    clamp_span,
-    diff_to_ops,
-    ensure_utf8,
-    find_nth,
-    find_nth_from,
-    offset_to_rowcol,
-    rowcol_to_offset,
-    transform_offset,
-)
+from overleaf_mcp.socketio import decode_legacy_payload
+from overleaf_mcp.socketio import wire_json
+from overleaf_mcp.textops import apply_text_ops
+from overleaf_mcp.textops import clamp_span
+from overleaf_mcp.textops import diff_to_ops
+from overleaf_mcp.textops import find_nth
+from overleaf_mcp.textops import find_nth_from
+from overleaf_mcp.textops import offset_to_rowcol
+from overleaf_mcp.textops import ops_from_utf16
+from overleaf_mcp.textops import ops_to_utf16
+from overleaf_mcp.textops import py_index_to_utf16
+from overleaf_mcp.textops import rowcol_to_offset
+from overleaf_mcp.textops import transform_offset
+from overleaf_mcp.textops import utf16_index_to_py
+from overleaf_mcp.textops import utf16_length
+
+# ---------- Unicode wire protocol and ShareJS coordinates ----------
+
+def test_wire_json_emits_real_utf8_characters():
+    value = {"op": [{"p": 0, "i": "café 😀"}]}
+    payload = wire_json(value)
+    assert "café 😀" in payload
+    assert "\\ud83d" not in payload
+    assert json.loads(payload) == value
 
 
-# ---------- ensure_utf8 (Issue 11: mojibake breaks cursor offsets) ----------
-
-def test_ensure_utf8_recovers_latin1_mojibake():
-    # websocket-client hands the UTF-8 payload back decoded as latin-1, so “
-    # (U+201C, bytes E2 80 9C) arrives as three code points. Recover it.
-    assert ensure_utf8("\xe2\x80\x9c") == "“"
-    assert ensure_utf8("caf\xc3\xa9") == "café"          # é mojibake
-    assert ensure_utf8("\xe2\x80\x9cDept\xe2\x80\x9d") == "“Dept”"
-
-
-def test_ensure_utf8_ascii_and_real_unicode_unchanged():
-    assert ensure_utf8('5:::{"name":"joinDoc"}') == '5:::{"name":"joinDoc"}'
-    # already-correct BMP text isn't a latin-1 round-trip -> returned unchanged
-    assert ensure_utf8("“quote”") == "“quote”"
-    assert ensure_utf8("café") == "café"
+def test_legacy_socketio_payload_decodes_nested_unicode():
+    legacy_quote = "“".encode("utf-8").decode("latin-1")
+    legacy_emoji = "😀".encode("utf-8").decode("latin-1")
+    payload = {"args": [[f"{legacy_quote}text", legacy_emoji]], "plain": "café"}
+    assert decode_legacy_payload(payload) == {
+        "args": [["“text", "😀"]],
+        "plain": "café",
+    }
 
 
-def test_ensure_utf8_bytes_input():
-    assert ensure_utf8("“smart”".encode("utf-8")) == "“smart”"
+def test_utf16_coordinate_conversion_for_astral_text():
+    text = "A😀B"
+    assert len(text) == 3
+    assert utf16_length(text) == 4
+    assert py_index_to_utf16(text, 2) == 3
+    assert utf16_index_to_py(text, 3) == 2
+    with pytest.raises(ValueError, match="splits a surrogate pair"):
+        utf16_index_to_py(text, 2)
 
 
-def test_ensure_utf8_offset_count_matches_server():
-    # The whole point: one code point per character, so offsets line up.
-    recovered = ensure_utf8("A\xe2\x80\x9cB\xe2\x80\x9dC")
-    assert len(recovered) == 5  # A “ B ” C  (not 9)
+def test_sharejs_op_conversion_round_trip():
+    text = "A😀B"
+    local = [{"p": 2, "i": "X"}]
+    wire = ops_to_utf16(text, local)
+    assert wire == [{"p": 3, "i": "X"}]
+    assert ops_from_utf16(text, wire) == local
+
+
+def test_compound_ops_convert_against_evolving_text():
+    text = "A😀B"
+    local = [{"p": 1, "d": "😀"}, {"p": 1, "i": "🙂"}]
+    assert ops_to_utf16(text, local) == [
+        {"p": 1, "d": "😀"},
+        {"p": 1, "i": "🙂"},
+    ]
+
+
+def test_editor_rejects_non_bmp_insertion_before_transport():
+    editor = OverleafEditor.__new__(OverleafEditor)
+    with pytest.raises(EditorError, match="cannot preserve non-BMP"):
+        editor.apply_op("doc", [{"p": 0, "i": "😀"}], 1)
 
 
 # ---------- _find_insertion_id (Issue 12: revise_change returned a stale id) ----
 
 def _editor_with_ranges(ranges):
     ed = OverleafEditor.__new__(OverleafEditor)
-    ed.doc_state = lambda path, with_ranges=False: (None, None, None, ranges)
+    ed.doc_state = lambda path, with_ranges=False: (
+        None, ["x" * 1000], None, ranges
+    )
     return ed
 
 

@@ -36,6 +36,7 @@ login = ["playwright"]
 
 [tool.poetry.group.dev.dependencies]
 pytest = ">=8.0"                                   # unit tests (see tests/)
+ruff = ">=0.6"                                     # linting and formatting
 
 [tool.poetry.scripts]
 overleaf-mcp = "overleaf_mcp.server:main"
@@ -47,6 +48,12 @@ build-backend = "poetry.core.masonry.api"
 
 [tool.ruff]
 line-length = 100
+
+[tool.ruff.lint]
+extend-select = ["E501", "I"]
+
+[tool.ruff.lint.isort]
+force-single-line = true
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

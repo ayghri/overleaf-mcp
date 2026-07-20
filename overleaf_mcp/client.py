@@ -13,7 +13,8 @@ import platform
 import random
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
+from dataclasses import field
 from pathlib import Path
 
 import fitz  # PyMuPDF
@@ -23,8 +24,11 @@ from .commands import parse_command_blocks
 from .config import Config
 from .editor import OverleafEditor
 from .github import build_issue
-from .registry import AgentConflict, BOT_NAMES, read_live_agents
-from .session import AuthError, OverleafSession
+from .registry import BOT_NAMES
+from .registry import AgentConflict
+from .registry import read_live_agents
+from .session import AuthError
+from .session import OverleafSession
 
 # Page size (lines) for an unbounded read_file, to bound per-call context.
 _READ_PAGE_LINES = 100
@@ -117,35 +121,35 @@ class OverleafClient:
     def project_id(self) -> str:
         return self._project_id
 
-    def list_projects(self) -> list[dict]:
-        """List the account's projects, most recently updated first."""
+    def list_projects(self, detail: bool = False) -> list[dict]:
+        """List projects, omitting archival metadata unless detail is requested."""
         response = self.session.post_json("/api/project", {})
         if response.status_code != 200:
             raise AuthError(
                 f"list projects failed: HTTP {response.status_code}"
             )
-        projects = []
+        projects: list[tuple[str, dict]] = []
         for project in response.json().get("projects", []):
             project_id = project.get("id") or project.get("_id")
-            projects.append(
-                {
-                    "id": project_id,
-                    "name": project.get("name"),
-                    "access_level": project.get("accessLevel"),
-                    "last_updated": project.get("lastUpdated"),
-                    "archived": project.get("archived", False),
-                    "trashed": project.get("trashed", False),
-                    "active": project_id == self._project_id,
-                }
-            )
+            item = {
+                "id": project_id,
+                "name": project.get("name"),
+                "access_level": project.get("accessLevel"),
+                "active": project_id == self._project_id,
+            }
+            if detail:
+                item.update(
+                    last_updated=project.get("lastUpdated"),
+                    archived=project.get("archived", False),
+                    trashed=project.get("trashed", False),
+                )
+            projects.append((project.get("lastUpdated") or "", item))
             if project_id:
                 self._project_meta[project_id] = {
                     "name": project.get("name"),
                     "access_level": project.get("accessLevel"),
                 }
-        return sorted(
-            projects, key=lambda p: p["last_updated"] or "", reverse=True
-        )
+        return [item for _, item in sorted(projects, reverse=True, key=lambda pair: pair[0])]
 
     def current_project(self) -> dict:
         """Return the active project's id, plus name/access (from a cached lookup).
@@ -452,9 +456,19 @@ class OverleafClient:
 
     # ---------- files (over the live realtime channel) ----------
 
-    def list_files(self) -> list[dict]:
-        """List project files from the live file tree (no download)."""
-        return sorted(self.editor().entries(), key=lambda entry: entry["path"])
+    def list_files(self, detail: bool = False) -> list[dict]:
+        """List project files without internal ids unless detail is requested."""
+        entries = sorted(self.editor().entries(), key=lambda entry: entry["path"])
+        if detail:
+            return entries
+        return [
+            {
+                key: entry[key]
+                for key in ("path", "type", "size")
+                if key in entry
+            }
+            for entry in entries
+        ]
 
     def read_file(
         self,
@@ -463,13 +477,16 @@ class OverleafClient:
         end_line: int | None = None,
         max_chars: int | None = None,
         page: int = 1,
+        start_char: int | None = None,
     ) -> dict:
         """Read a document over the live channel (does not move the bot's cursor).
 
         With no explicit start_line/end_line/max_chars, the doc is paged in
         100-line pages: `page` selects which one, and the result carries page,
         total_pages, and next_page (with truncated) when more remain. An explicit
-        range or max_chars bypasses paging. Binary files return metadata only.
+        range or max_chars bypasses paging. A max_chars window returns next_char,
+        which can be passed as start_char to continue without losing a partial line.
+        Binary files return metadata only.
         """
         editor = self.editor()
         if not editor.is_doc(path):
@@ -493,7 +510,25 @@ class OverleafClient:
         else:
             _, lines, version, _ = editor.doc_state(path)
         result = {"path": path, "binary": False, "version": version}
-        paged = start_line is None and end_line is None and max_chars is None
+        if start_char is not None and (start_line is not None or end_line is not None):
+            raise ValueError("start_char cannot be combined with start_line/end_line")
+        char_window = max_chars is not None or start_char is not None
+        if char_window:
+            full_text = "\n".join(lines)
+            first_char = max(0, min(start_char or 0, len(full_text)))
+            budget = len(full_text) - first_char if max_chars is None else max(0, max_chars)
+            last_char = min(len(full_text), first_char + budget)
+            result.update(
+                total_lines=len(lines),
+                start_char=first_char,
+                end_char=last_char,
+                content=full_text[first_char:last_char],
+            )
+            if last_char < len(full_text):
+                result["truncated"] = True
+                result["next_char"] = last_char
+            return result
+        paged = start_line is None and end_line is None
         if paged:
             # An unbounded whole-file read is the biggest context drain: serve it
             # one 100-line page at a time (page num provided by the caller).
@@ -508,9 +543,6 @@ class OverleafClient:
                 result["next_page"] = page + 1
         else:
             result.update(_select_lines(lines, start_line, end_line))
-            if max_chars is not None and len(result.get("content", "")) > max_chars:
-                result["content"] = result["content"][:max_chars]
-                result["truncated"] = True
         return result
 
     def download_file(self, path: str, max_bytes: int = 10_485_760) -> dict:

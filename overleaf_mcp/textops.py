@@ -7,31 +7,93 @@ minimal op. They are gathered here — rather than living inside the editor —
 because the cursor, the edit operations, and diffing all reuse them, and because
 being pure they are the natural unit-test surface (see tests/test_editor_ops.py).
 
-Coordinate convention: a document is one string (its lines joined by "\\n"); an
-offset is a 0-indexed code-point index into that string. Offsets match ShareJS
-for BMP text (which covers LaTeX source); astral-plane characters could misalign.
+Coordinate convention: local offsets are 0-indexed Python code-point indices.
+ShareJS uses JavaScript UTF-16 code-unit offsets, so operations are converted at
+the transport boundary by ``ops_to_utf16`` and ``ops_from_utf16``.
 """
 
 from difflib import SequenceMatcher
 
 
-def ensure_utf8(frame: str | bytes) -> str:
-    """Return a websocket frame as proper Unicode text.
+def utf16_length(text: str) -> int:
+    """Number of JavaScript UTF-16 code units in ``text``."""
+    return len(text.encode("utf-16-le")) // 2
 
-    websocket-client (1.9) hands back the UTF-8 payload decoded as latin-1 — each
-    byte as its own code point — so a smart quote like the left double quote
-    arrives as three characters instead of one. Uncorrected, the cached document
-    is longer than Overleaf's, so character offsets exceed the server's ShareJS OT
-    positions and edits land on the wrong text. Re-decode so one code point == one
-    character, matching the server. ASCII is unaffected; a frame that is already
-    proper Unicode (or not a latin-1 round-trip) is returned unchanged.
+
+def py_index_to_utf16(text: str, index: int) -> int:
+    """Convert a Python code-point boundary to a ShareJS UTF-16 offset."""
+    index = max(0, min(index, len(text)))
+    return utf16_length(text[:index])
+
+
+def utf16_index_to_py(text: str, offset: int) -> int:
+    """Converts a ShareJS UTF-16 boundary to a Python code-point index.
+
+    Args:
+        text: Unicode document text.
+        offset: Zero-based UTF-16 code-unit offset.
+
+    Returns:
+        The corresponding Python code-point index.
+
+    Raises:
+        ValueError: If the offset exceeds the text or splits a surrogate pair.
     """
-    if isinstance(frame, bytes):
-        return frame.decode("utf-8", "replace")
+    offset = max(0, offset)
+    encoded = text.encode("utf-16-le")
+    boundary = offset * 2
+    if boundary > len(encoded):
+        raise ValueError(
+            f"UTF-16 offset {offset} exceeds document length {len(encoded) // 2}"
+        )
     try:
-        return frame.encode("latin-1").decode("utf-8")
-    except UnicodeError:
-        return frame
+        return len(encoded[:boundary].decode("utf-16-le"))
+    except UnicodeDecodeError as error:
+        raise ValueError(f"UTF-16 offset {offset} splits a surrogate pair") from error
+
+
+def ops_to_utf16(text: str, ops: list[dict]) -> list[dict]:
+    """Converts local code-point OT positions to ShareJS UTF-16 positions.
+
+    Args:
+        text: Document text before the compound operation.
+        ops: Operations whose positions use Python code-point indices.
+
+    Returns:
+        Copies of the operations with UTF-16 positions.
+    """
+    converted: list[dict] = []
+    current = text
+    for op in ops:
+        local = dict(op)
+        wire = dict(op)
+        wire["p"] = py_index_to_utf16(current, local.get("p", 0))
+        converted.append(wire)
+        current = apply_text_ops(current, [local])
+    return converted
+
+
+def ops_from_utf16(text: str, ops: list[dict]) -> list[dict]:
+    """Converts ShareJS UTF-16 OT positions to local code-point positions.
+
+    Args:
+        text: Document text before the compound operation.
+        ops: Operations whose positions use JavaScript UTF-16 code units.
+
+    Returns:
+        Copies of the operations with Python code-point positions.
+
+    Raises:
+        ValueError: If an operation position is not a valid UTF-16 boundary.
+    """
+    converted: list[dict] = []
+    current = text
+    for op in ops:
+        local = dict(op)
+        local["p"] = utf16_index_to_py(current, int(op.get("p", 0)))
+        converted.append(local)
+        current = apply_text_ops(current, [local])
+    return converted
 
 
 def apply_text_ops(text: str, ops: list[dict]) -> str:

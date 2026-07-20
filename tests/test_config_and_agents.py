@@ -12,8 +12,10 @@ import types
 import pytest
 
 from overleaf_mcp.client import OverleafClient
-from overleaf_mcp.registry import AgentConflict, pid_alive, read_live_agents
 from overleaf_mcp.config import Config
+from overleaf_mcp.registry import AgentConflict
+from overleaf_mcp.registry import pid_alive
+from overleaf_mcp.registry import read_live_agents
 
 
 @pytest.fixture

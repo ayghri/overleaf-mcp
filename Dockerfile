@@ -7,7 +7,7 @@
 # browser stack at all and this image stays lean.
 #
 # Build:  docker build -t overleaf-mcp .
-# Run  :  see the "Run in Docker" section of the README.
+# Run  :  see the "Docker" section of the README.
 FROM python:3.12-slim
 
 WORKDIR /app

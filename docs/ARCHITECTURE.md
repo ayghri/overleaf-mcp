@@ -73,6 +73,10 @@ Overleaf without any tool call:
   cached doc in version order. On a version gap it flags the doc; the worker
   **re-joins it authoritatively** in the background.
 - File-tree events (create/rename/delete) update the cached tree.
+- WebSocket frames are decoded from raw bytes as strict UTF-8. After JSON
+  parsing, the Socket.IO 0.9 codec decodes Overleaf's application strings, which
+  represent UTF-8 bytes as Latin-1 code points. Outbound JSON uses real UTF-8
+  rather than escaped surrogate pairs.
 
 ## Editing (review mode + anchored cursor)
 
@@ -91,6 +95,14 @@ main unit-test surface):
 - The cursor is a character **offset** (with a selection anchor). It is
   **OT-transformed on every incoming edit** (`transform_offset`), so it stays
   pinned to its logical spot even while a human types above it.
+- Editor/search/diff offsets are Python code-point indices. The ShareJS boundary
+  converts operation positions to and from JavaScript UTF-16 code units using
+  Python's UTF-16 codec; malformed mid-surrogate positions fail instead of
+  shifting an edit.
+- The legacy Overleaf endpoint replaces non-BMP insertion text, so source
+  mutations reject astral characters before sending them instead of allowing
+  silent corruption. BMP Unicode, including accented text, CJK, and smart
+  punctuation, remains supported.
 - Placement is content-based (`goto_text` finds text; `goto_file` for a line).
   `select_to_text` extends the selection to another piece of text, searching
   **forward from the cursor** (`find_nth_from`) — so a repeated anchor (e.g.
@@ -140,12 +152,13 @@ and writes it under the state dir — returning the path, never bytes in context
 ## Tools
 
 The tools fall into groups: **projects** (list/select), **read/inspect**
-(`list_files`, `search`, `read_file`, `download_file`, `list_changes`),
+(`list_files`, `create_file`, `search`, `read_file`, `download_file`, `list_changes`),
 **cursor-anchored tracked edits** (`goto_*`, `select_to_text`, `insert_at_cursor`,
 delete/replace, `edit_file`, `undo_change`/`revise_change`), the **task inbox**
 (`whoami`, `wait_for_command`, claim/complete), **compile/output**
 (`compile_project`, `get_logs`, `get_page_count`, `screenshot`), and
-**server/help** (`server_info` for the running build/version/tool set;
+**server/help** (`workflow_help` for the shared reviewer contract; `server_info`
+for the running build/version/tool set;
 `report_issue`, which formats a GitHub issue with non-sensitive diagnostics via
 `github.py` but never submits it — no credentials or network to GitHub). The
 README's *Tools* tables are the authoritative list of every tool and signature.
@@ -153,12 +166,13 @@ README's *Tools* tables are the authoritative list of every tool and signature.
 ### Context budget
 
 Tool metadata and responses are kept small so the agent has room for the
-manuscript. `INSTRUCTIONS` is a few lines and each tool docstring is one or two
-sentences (the standing schema is ~4k tokens, not ~25k). Responses are bounded by
-default: `read_file` serves 100-line **pages** (`page` selects one; a range or
-`max_chars` bypasses it), `search` returns a capped number of hits with each line
-truncated, `list_changes` shows short text previews unless `full=True`, and
-binaries/large PDFs are handed back as file paths rather than base64.
+manuscript. There are no global FastMCP instructions because some hosts repeat
+them in every tool description. The shared contract lives once in
+`workflow_help`, and each tool has a short local description. Responses are
+bounded by default: `read_file` serves 100-line **pages** or returns `next_char`
+for a bounded character window, `search` caps hits and line lengths,
+`list_changes` uses previews unless `full=True`, and binaries/large PDFs are
+returned as file paths rather than base64.
 
 ## Components (layering)
 
