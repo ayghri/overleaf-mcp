@@ -11,7 +11,8 @@ import types
 
 import pytest
 
-from overleaf_mcp.client import AgentConflict, OverleafClient, _pid_alive, read_live_agents
+from overleaf_mcp.client import OverleafClient
+from overleaf_mcp.registry import AgentConflict, pid_alive, read_live_agents
 from overleaf_mcp.config import Config
 
 
@@ -87,8 +88,8 @@ def _write_agent(state_dir, agent_id, pid):
 
 
 def test_pid_alive_self_and_dead():
-    assert _pid_alive(os.getpid()) is True
-    assert _pid_alive(2_000_000_000) is False  # unused, out-of-range pid
+    assert pid_alive(os.getpid()) is True
+    assert pid_alive(2_000_000_000) is False  # unused, out-of-range pid
 
 
 def test_read_live_agents_prunes_dead(isolated):

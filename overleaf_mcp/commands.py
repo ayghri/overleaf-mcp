@@ -46,18 +46,24 @@ def parse_command_blocks(lines: list[str], bot_id: str) -> list[dict]:
             if end and end.group(1).lower() == bot_id.lower():
                 break
             found = _best_status(lines[j])
-            if found and (status is None or _STATUS_RANK[found[0]] > _STATUS_RANK[status]):
+            if found and (
+                status is None or _STATUS_RANK[found[0]] > _STATUS_RANK[status]
+            ):
                 status, task, status_line = found[0], found[1], j
             j += 1
 
         if j < len(lines):  # matched an end marker
-            region_start = (status_line + 1 if status_line is not None else i) + 1
+            region_start = (
+                status_line + 1 if status_line is not None else i
+            ) + 1
             blocks.append(
                 {
                     "status": status,
                     "task": task,
                     "bot_line": i + 1,
-                    "status_line": (status_line + 1) if status_line is not None else None,
+                    "status_line": (
+                        (status_line + 1) if status_line is not None else None
+                    ),
                     "end_line": j + 1,
                     "region_start_line": region_start,
                     "region_end_line": j,  # line before the end marker

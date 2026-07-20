@@ -12,11 +12,9 @@ import os
 import platform
 import random
 import re
-import shlex
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote
 
 import fitz  # PyMuPDF
 
@@ -24,60 +22,12 @@ from . import __version__
 from .commands import parse_command_blocks
 from .config import Config
 from .editor import OverleafEditor
+from .github import build_issue
+from .registry import AgentConflict, BOT_NAMES, read_live_agents
 from .session import AuthError, OverleafSession
 
-# GitHub project for user-filed issues (report_issue). The tool prepares an issue
-# but never submits it — no credentials, no network to GitHub from the server.
-ISSUE_REPO = "ayghri/overleaf-mcp"
-ISSUE_REPO_URL = "https://github.com/ayghri/overleaf-mcp"
-_ISSUE_KIND_LABELS = {"bug": "bug", "feature": "enhancement", "question": "question"}
-
-# Friendly identities assigned to an agent when no --agent-id is given.
-BOT_NAMES = (
-    "fox", "owl", "wren", "lynx", "sage", "jay", "ember", "otter", "heron",
-    "raven", "finch", "moth", "cedar", "flint", "koi", "mica", "sol", "vale",
-)
-
-
-class AgentConflict(RuntimeError):
-    """Raised when a requested agent-id is already claimed by a live instance."""
-
-
-def _pid_alive(pid: int) -> bool:
-    """True if a process with `pid` currently exists."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True  # exists, owned by another user
-    except (OSError, TypeError):
-        return False
-    return True
-
-
-def read_live_agents(state_dir: Path) -> list[dict]:
-    """Registered agents whose process is still alive (pruning stale entries).
-
-    Each entry: {agent_id, pid, project_id}. Reads the run/ registry under the
-    state dir; safe to call without constructing a client.
-    """
-    run_dir = state_dir / "run"
-    live: list[dict] = []
-    if not run_dir.is_dir():
-        return live
-    for entry in sorted(run_dir.glob("*.json")):
-        try:
-            info = json.loads(entry.read_text())
-        except (OSError, ValueError):
-            continue
-        if isinstance(info.get("pid"), int) and _pid_alive(info["pid"]):
-            live.append(info)
-        else:
-            with contextlib.suppress(OSError):
-                entry.unlink()
-    return live
-
+# Page size (lines) for an unbounded read_file, to bound per-call context.
+_READ_PAGE_LINES = 100
 
 @dataclass
 class CompileResult:
@@ -97,14 +47,18 @@ class OverleafClient:
         # One agent per running server. A given agent_id must be unique among live
         # instances, so actions can be attributed and %%bot tasks routed cleanly.
         self.agent_id = self._claim_agent_id(self.cfg.agent_id)
-        self._delivered: set[tuple[str, str]] = set()  # (doc, task) already handed out
+        self._delivered: set[tuple[str, str]] = (
+            set()
+        )  # (doc, task) already handed out
         self._active_project_file = (
             self.cfg.state_dir / "agents" / f"{self.agent_id}.project"
         )
         self._project_id = self._load_active_project()
 
         self._last_compile: CompileResult | None = None
-        self._pdf_cache: tuple[str, bytes] | None = None  # (build_id, pdf bytes)
+        self._pdf_cache: tuple[str, bytes] | None = (
+            None  # (build_id, pdf bytes)
+        )
         self._editor: OverleafEditor | None = None
         # id -> {name, access_level}, filled by list_projects so current_project
         # stays local (no per-call HTTP, which also risks a 429).
@@ -138,8 +92,13 @@ class OverleafClient:
         with contextlib.suppress(OSError):
             self._run_file.parent.mkdir(parents=True, exist_ok=True)
             self._run_file.write_text(
-                json.dumps({"agent_id": self.agent_id, "pid": os.getpid(),
-                            "project_id": self._project_id})
+                json.dumps(
+                    {
+                        "agent_id": self.agent_id,
+                        "pid": os.getpid(),
+                        "project_id": self._project_id,
+                    }
+                )
             )
 
     def _deregister(self) -> None:
@@ -162,7 +121,9 @@ class OverleafClient:
         """List the account's projects, most recently updated first."""
         response = self.session.post_json("/api/project", {})
         if response.status_code != 200:
-            raise AuthError(f"list projects failed: HTTP {response.status_code}")
+            raise AuthError(
+                f"list projects failed: HTTP {response.status_code}"
+            )
         projects = []
         for project in response.json().get("projects", []):
             project_id = project.get("id") or project.get("_id")
@@ -179,9 +140,12 @@ class OverleafClient:
             )
             if project_id:
                 self._project_meta[project_id] = {
-                    "name": project.get("name"), "access_level": project.get("accessLevel"),
+                    "name": project.get("name"),
+                    "access_level": project.get("accessLevel"),
                 }
-        return sorted(projects, key=lambda p: p["last_updated"] or "", reverse=True)
+        return sorted(
+            projects, key=lambda p: p["last_updated"] or "", reverse=True
+        )
 
     def current_project(self) -> dict:
         """Return the active project's id, plus name/access (from a cached lookup).
@@ -226,7 +190,12 @@ class OverleafClient:
         if self._editor is not None:
             self._editor.close()
             self._editor = None
-        return {"id": project_id, "name": name, "access_level": access_level, "selected": True}
+        return {
+            "id": project_id,
+            "name": name,
+            "access_level": access_level,
+            "selected": True,
+        }
 
     def _load_active_project(self) -> str:
         """Resolve the project id at startup.
@@ -281,7 +250,9 @@ class OverleafClient:
         if not alive:
             if current is not None:
                 current.close()
-            current = OverleafEditor(self.session, self.cfg, project_id=self._project_id)
+            current = OverleafEditor(
+                self.session, self.cfg, project_id=self._project_id
+            )
             current.connect()
             self._editor = current
         return current
@@ -294,10 +265,12 @@ class OverleafClient:
     def edit_file(self, path: str, new_content: str) -> dict:
         return self.editor().set_content(path, new_content)
 
-    def list_changes(self, path: str) -> dict:
-        return self.editor().list_changes(path)
+    def list_changes(self, path: str, full: bool = False) -> dict:
+        return self.editor().list_changes(path, full)
 
-    def undo_change(self, path: str, change_id: str, expect_chars: int | None = None) -> dict:
+    def undo_change(
+        self, path: str, change_id: str, expect_chars: int | None = None
+    ) -> dict:
         return self.editor().undo_change(path, change_id, expect_chars)
 
     def revise_change(self, path: str, change_id: str, new_text: str) -> dict:
@@ -307,7 +280,9 @@ class OverleafClient:
         """Move the bot's live cursor to a file/line/column without returning content."""
         return self.editor().focus(path, line, column)
 
-    def goto_text(self, path: str, find: str, at: str = "after", nth: int = 1) -> dict:
+    def goto_text(
+        self, path: str, find: str, at: str = "after", nth: int = 1
+    ) -> dict:
         return self.editor().goto_text(path, find, at, nth)
 
     def select_to_text(
@@ -318,7 +293,9 @@ class OverleafClient:
         allow_backward: bool = False,
         max_chars: int | None = None,
     ) -> dict:
-        return self.editor().select_to_text(find, at, nth, allow_backward, max_chars)
+        return self.editor().select_to_text(
+            find, at, nth, allow_backward, max_chars
+        )
 
     def insert_at_cursor(self, text: str) -> dict:
         return self.editor().insert_at_cursor(text)
@@ -329,17 +306,27 @@ class OverleafClient:
     def delete_line_offset(self, first: int = 0, last: int = 0) -> dict:
         return self.editor().delete_line_offset(first, last)
 
-    def replace_line_offset(self, first: int = 0, last: int = 0, text: str = "") -> dict:
+    def replace_line_offset(
+        self, first: int = 0, last: int = 0, text: str = ""
+    ) -> dict:
         return self.editor().replace_line_offset(first, last, text)
 
     # ---------- task commands (multi-agent inbox) ----------
 
     def whoami(self) -> dict:
         """This instance's bot id, process pid, and active project."""
-        return {"agent_id": self.agent_id, "pid": os.getpid(), "project_id": self._project_id}
+        return {
+            "agent_id": self.agent_id,
+            "pid": os.getpid(),
+            "project_id": self._project_id,
+        }
 
     def report_issue(
-        self, title: str, body: str, kind: str = "bug", labels: list[str] | None = None
+        self,
+        title: str,
+        body: str,
+        kind: str = "bug",
+        labels: list[str] | None = None,
     ) -> dict:
         """Prepare a GitHub issue for the overleaf-mcp repo (does not submit it).
 
@@ -348,9 +335,14 @@ class OverleafClient:
         """
         if not title.strip() or not body.strip():
             raise ValueError("report_issue needs a non-empty title and body")
-        return _build_issue(
-            title.strip(), body, kind, __version__,
-            platform.python_version(), platform.platform(), labels,
+        return build_issue(
+            title.strip(),
+            body,
+            kind,
+            __version__,
+            platform.python_version(),
+            platform.platform(),
+            labels,
         )
 
     def get_commands(self, status: str | None = None) -> dict:
@@ -393,26 +385,41 @@ class OverleafClient:
                 return {"agent_id": self.agent_id, "commands": fresh}
             remaining = deadline - time.monotonic()
             if remaining <= 0 or editor._closed:
-                return {"agent_id": self.agent_id, "commands": [], "timed_out": True}
+                return {
+                    "agent_id": self.agent_id,
+                    "commands": [],
+                    "timed_out": True,
+                }
             seq = editor.wait_for_change(seq, remaining)
 
     def claim_command(self, doc: str, task_contains: str | None = None) -> dict:
         """Claim an open task: flip its `%%todo:` marker to `%%doing:`."""
         return self._flip_status(doc, "todo", "doing", task_contains)
 
-    def complete_command(self, doc: str, task_contains: str | None = None) -> dict:
+    def complete_command(
+        self, doc: str, task_contains: str | None = None
+    ) -> dict:
         """Mark a task done: flip its `%%doing:` marker to `%%done:`."""
         return self._flip_status(doc, "doing", "done", task_contains)
 
-    def _flip_status(self, doc: str, from_status: str, to_status: str,
-                     task_contains: str | None) -> dict:
+    def _flip_status(
+        self,
+        doc: str,
+        from_status: str,
+        to_status: str,
+        task_contains: str | None,
+    ) -> dict:
         editor = self.editor()
         doc_id, lines, version, _ = editor.doc_state(doc)
         target = next(
             (
-                b for b in parse_command_blocks(lines, self.agent_id)
-                if b["status"] == from_status and b["status_line"]
-                and (task_contains is None or task_contains in (b["task"] or ""))
+                b
+                for b in parse_command_blocks(lines, self.agent_id)
+                if b["status"] == from_status
+                and b["status_line"]
+                and (
+                    task_contains is None or task_contains in (b["task"] or "")
+                )
             ),
             None,
         )
@@ -428,12 +435,20 @@ class OverleafClient:
         # Minimal tracked edit: swap just the keyword so the change reads cleanly.
         editor.apply_op(
             doc_id,
-            [{"p": pos, "d": line_text[match.start():match.end()]}, {"p": pos, "i": to_status}],
+            [
+                {"p": pos, "d": line_text[match.start() : match.end()]},
+                {"p": pos, "i": to_status},
+            ],
             version,
         )
         editor.update_position(doc_id, row=line_index)
-        return {"doc": doc, "agent_id": self.agent_id, "task": target["task"],
-                "status": to_status, "line": target["status_line"]}
+        return {
+            "doc": doc,
+            "agent_id": self.agent_id,
+            "task": target["task"],
+            "status": to_status,
+            "line": target["status_line"],
+        }
 
     # ---------- files (over the live realtime channel) ----------
 
@@ -442,19 +457,32 @@ class OverleafClient:
         return sorted(self.editor().entries(), key=lambda entry: entry["path"])
 
     def read_file(
-        self, path: str, start_line: int | None = None, end_line: int | None = None
+        self,
+        path: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        max_chars: int | None = None,
+        page: int = 1,
     ) -> dict:
         """Read a document over the live channel (does not move the bot's cursor).
 
-        Binary files return metadata only (no text content).
+        With no explicit start_line/end_line/max_chars, the doc is paged in
+        100-line pages: `page` selects which one, and the result carries page,
+        total_pages, and next_page (with truncated) when more remain. An explicit
+        range or max_chars bypasses paging. Binary files return metadata only.
         """
         editor = self.editor()
         if not editor.is_doc(path):
-            match = next((e for e in editor.entries() if e["path"] == path), None)
+            match = next(
+                (e for e in editor.entries() if e["path"] == path), None
+            )
             if match is None:
                 available = sorted(e["path"] for e in editor.entries())
-                raise FileNotFoundError(f"{path!r} not in project. Available: {available}")
-            return {"path": path, "binary": True, "size": match.get("size")}
+                raise FileNotFoundError(
+                    f"{path!r} not in project. Available: {available}"
+                )
+            return {"path": path, "binary": True, "size": match.get("size"),
+                    "hint": "binary file — use download_file to fetch its bytes"}
         # Serve from the live subscription if it's tracking this doc; otherwise
         # re-join to fetch (and subscribe to) the authoritative state. Reading does
         # NOT move the bot's cursor — only goto_file and edits do — so background
@@ -464,8 +492,60 @@ class OverleafClient:
             lines, version = cached
         else:
             _, lines, version, _ = editor.doc_state(path)
-        return {"path": path, "binary": False, "version": version,
-                **_select_lines(lines, start_line, end_line)}
+        result = {"path": path, "binary": False, "version": version}
+        paged = start_line is None and end_line is None and max_chars is None
+        if paged:
+            # An unbounded whole-file read is the biggest context drain: serve it
+            # one 100-line page at a time (page num provided by the caller).
+            total_pages = max(1, -(-len(lines) // _READ_PAGE_LINES))  # ceil div
+            page = max(1, min(page, total_pages))
+            first = (page - 1) * _READ_PAGE_LINES + 1
+            result.update(_select_lines(lines, first, page * _READ_PAGE_LINES))
+            result["page"] = page
+            result["total_pages"] = total_pages
+            if page < total_pages:
+                result["truncated"] = True
+                result["next_page"] = page + 1
+        else:
+            result.update(_select_lines(lines, start_line, end_line))
+            if max_chars is not None and len(result.get("content", "")) > max_chars:
+                result["content"] = result["content"][:max_chars]
+                result["truncated"] = True
+        return result
+
+    def download_file(self, path: str, max_bytes: int = 10_485_760) -> dict:
+        """Download a binary project file to a local path (returns metadata, not bytes).
+
+        Writes the file under the state dir's downloads/ and returns where it
+        landed, so bytes never enter the model context. For text docs use read_file.
+        """
+        editor = self.editor()
+        match = next((e for e in editor.entries() if e["path"] == path), None)
+        if match is None:
+            available = sorted(e["path"] for e in editor.entries())
+            raise FileNotFoundError(f"{path!r} not in project. Available: {available}")
+        if match.get("type") == "doc":
+            raise ValueError(f"{path!r} is a text document; use read_file, not download_file.")
+        response = self.session.get(
+            f"/project/{self._require_project()}/file/{match['id']}"
+        )
+        if response.status_code != 200:
+            raise FileNotFoundError(
+                f"download {path!r} failed: HTTP {response.status_code}"
+            )
+        data = response.content
+        truncated = len(data) > max_bytes
+        dest = self.cfg.state_dir / "downloads" / Path(path).name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_bytes(data[:max_bytes])
+        return {
+            "path": path,
+            "saved_to": str(dest),
+            "bytes": min(len(data), max_bytes),
+            "total_bytes": len(data),
+            "truncated": truncated,
+            "content_type": response.headers.get("content-type"),
+        }
 
     def search(
         self,
@@ -474,7 +554,8 @@ class OverleafClient:
         regex: bool = False,
         ignore_case: bool = False,
         context: int = 0,
-        max_results: int = 50,
+        max_results: int = 20,
+        line_chars: int = 200,
     ) -> dict:
         """Search documents for text and return matching lines, not whole files.
 
@@ -491,10 +572,13 @@ class OverleafClient:
             ignore_case: Case-insensitive match.
             context: Include this many lines on each side of a hit.
             max_results: Cap on hits returned (the scan stops once reached).
+            line_chars: Truncate each matching line to this many characters.
         """
         editor = self.editor()
         if regex:
-            matcher = re.compile(query, re.IGNORECASE if ignore_case else 0).search
+            matcher = re.compile(
+                query, re.IGNORECASE if ignore_case else 0
+            ).search
         elif ignore_case:
             needle = query.lower()
             matcher = lambda line: needle in line.lower()  # noqa: E731
@@ -507,7 +591,8 @@ class OverleafClient:
             else:  # directory prefix (e.g. "sections") -> every doc under it
                 prefix = path.rstrip("/") + "/"
                 docs = sorted(
-                    e["path"] for e in editor.entries()
+                    e["path"]
+                    for e in editor.entries()
                     if e["type"] == "doc" and e["path"].startswith(prefix)
                 )
                 if not docs:
@@ -515,7 +600,9 @@ class OverleafClient:
                         f"{path!r} is not a document or a directory containing documents"
                     )
         else:
-            docs = sorted(e["path"] for e in editor.entries() if e["type"] == "doc")
+            docs = sorted(
+                e["path"] for e in editor.entries() if e["type"] == "doc"
+            )
 
         results: list[dict] = []
         truncated = False
@@ -525,34 +612,44 @@ class OverleafClient:
             for index, line in enumerate(lines):
                 if not matcher(line):
                     continue
-                hit = {"doc": doc, "line": index + 1, "text": line[:400]}
+                text = line if len(line) <= line_chars else line[:line_chars] + "…"
+                hit = {"doc": doc, "line": index + 1, "text": text}
                 if context > 0:
-                    hit["before"] = lines[max(0, index - context):index]
-                    hit["after"] = lines[index + 1:index + 1 + context]
+                    hit["before"] = lines[max(0, index - context) : index]
+                    hit["after"] = lines[index + 1 : index + 1 + context]
                 results.append(hit)
                 if len(results) >= max_results:
                     truncated = True
                     break
             if truncated:
                 break
-        return {"query": query, "count": len(results),
-                "truncated": truncated, "results": results}
+        return {
+            "query": query,
+            "count": len(results),
+            "truncated": truncated,
+            "results": results,
+        }
 
     # ---------- compile ----------
 
-    def compile(self, root_doc_id: str | None = None, draft: bool = True) -> CompileResult:
+    def compile(
+        self, root_doc_id: str | None = None, draft: bool = True, clean: bool = False
+    ) -> CompileResult:
         # Draft mode (fast; images drawn as boxes) with auto-compile enabled, per
-        # project convention. Pass draft=False for a full-fidelity render.
+        # project convention. Pass draft=False for a full-fidelity render, or
+        # clean=True to force a full rebuild of aux files (BibTeX/refs) instead of
+        # an incremental compile.
         self.ensure_present()  # show the bot as active while it compiles
         payload = {
             "rootDoc_id": root_doc_id,
             "draft": draft,
             "check": "silent",
-            "incrementalCompilesEnabled": True,
+            "incrementalCompilesEnabled": not clean,
             "stopOnFirstError": False,
         }
         response = self.session.post_json(
-            f"/project/{self._require_project()}/compile?auto_compile=true", payload
+            f"/project/{self._require_project()}/compile?auto_compile=true",
+            payload,
         )
         if response.status_code != 200:
             raise AuthError(f"compile failed: HTTP {response.status_code}")
@@ -592,7 +689,9 @@ class OverleafClient:
             raise FileNotFoundError(f"No output file {path!r} in last compile.")
         response = self.session.get(url)
         if response.status_code != 200:
-            raise FileNotFoundError(f"Output {path} fetch failed: HTTP {response.status_code}")
+            raise FileNotFoundError(
+                f"Output {path} fetch failed: HTTP {response.status_code}"
+            )
         return response.content
 
     # ---------- logs ----------
@@ -629,68 +728,15 @@ class OverleafClient:
         """Render a 1-indexed PDF page to PNG bytes."""
         with fitz.open(stream=self._pdf_bytes(), filetype="pdf") as pdf:
             if page < 1 or page > pdf.page_count:
-                raise ValueError(f"page {page} out of range 1..{pdf.page_count}")
+                raise ValueError(
+                    f"page {page} out of range 1..{pdf.page_count}"
+                )
             return pdf[page - 1].get_pixmap(dpi=dpi).tobytes("png")
 
 
 def _line_char_offset(lines: list[str], line_index: int) -> int:
     """Character offset where 0-indexed line_index starts in "\n".join(lines)."""
     return sum(len(lines[i]) for i in range(line_index)) + line_index
-
-
-def _build_issue(
-    title: str,
-    body: str,
-    kind: str,
-    version: str,
-    python: str,
-    platform_str: str,
-    extra_labels: list[str] | None = None,
-) -> dict:
-    """Assemble a GitHub issue payload (title/body/url/gh command). No network.
-
-    Appends a non-sensitive Environment block (version/python/platform only — never
-    project ids or document content) and returns everything needed to submit the
-    issue elsewhere.
-    """
-    kind = (kind or "bug").strip().lower()
-    labels = [_ISSUE_KIND_LABELS.get(kind, "bug")]
-    for label in extra_labels or []:
-        if label and label not in labels:
-            labels.append(label)
-    full_body = (
-        f"{body.strip()}\n\n"
-        "---\n"
-        "_Filed via the overleaf-mcp `report_issue` tool._\n\n"
-        "### Environment\n"
-        f"- overleaf-mcp: {version}\n"
-        f"- python: {python}\n"
-        f"- platform: {platform_str}\n"
-    )
-    label_csv = ",".join(labels)
-    url = (
-        f"{ISSUE_REPO_URL}/issues/new?title={quote(title)}"
-        f"&body={quote(full_body)}&labels={quote(label_csv)}"
-    )
-    gh_command = (
-        f"gh issue create --repo {ISSUE_REPO} --title {shlex.quote(title)} "
-        f"--body {shlex.quote(full_body)} --label {shlex.quote(label_csv)}"
-    )
-    return {
-        "repo": ISSUE_REPO,
-        "title": title,
-        "kind": kind,
-        "labels": labels,
-        "body": full_body,
-        "url": url,
-        "gh_command": gh_command,
-        "submitted": False,
-        "how_to_submit": (
-            "This prepared the issue but did NOT submit it. To file it: run "
-            "`gh_command` with the GitHub CLI or a GitHub agent/MCP, or open `url` "
-            "in a browser to review and submit manually."
-        ),
-    }
 
 
 def _select_lines(

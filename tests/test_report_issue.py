@@ -6,7 +6,7 @@ it or leaks sensitive data (project ids, document content).
 
 from urllib.parse import quote
 
-from overleaf_mcp.client import ISSUE_REPO, _build_issue
+from overleaf_mcp.github import ISSUE_REPO, build_issue
 
 
 def _issue(**kw):
@@ -19,7 +19,7 @@ def _issue(**kw):
         platform_str="Linux-6.12",
     )
     args.update(kw)
-    return _build_issue(**args)
+    return build_issue(**args)
 
 
 def test_kind_maps_to_label():

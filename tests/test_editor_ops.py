@@ -10,32 +10,87 @@ import random
 
 import pytest
 
-from overleaf_mcp.editor import (
-    _apply_text_ops,
-    _clamp_span,
-    _diff_to_ops,
-    _find_nth,
-    _find_nth_from,
-    _offset_to_rowcol,
-    _rowcol_to_offset,
-    _transform_offset,
+from overleaf_mcp.editor import OverleafEditor
+from overleaf_mcp.textops import (
+    apply_text_ops,
+    clamp_span,
+    diff_to_ops,
+    ensure_utf8,
+    find_nth,
+    find_nth_from,
+    offset_to_rowcol,
+    rowcol_to_offset,
+    transform_offset,
 )
 
 
-# ---------- _apply_text_ops ----------
+# ---------- ensure_utf8 (Issue 11: mojibake breaks cursor offsets) ----------
+
+def test_ensure_utf8_recovers_latin1_mojibake():
+    # websocket-client hands the UTF-8 payload back decoded as latin-1, so “
+    # (U+201C, bytes E2 80 9C) arrives as three code points. Recover it.
+    assert ensure_utf8("\xe2\x80\x9c") == "“"
+    assert ensure_utf8("caf\xc3\xa9") == "café"          # é mojibake
+    assert ensure_utf8("\xe2\x80\x9cDept\xe2\x80\x9d") == "“Dept”"
+
+
+def test_ensure_utf8_ascii_and_real_unicode_unchanged():
+    assert ensure_utf8('5:::{"name":"joinDoc"}') == '5:::{"name":"joinDoc"}'
+    # already-correct BMP text isn't a latin-1 round-trip -> returned unchanged
+    assert ensure_utf8("“quote”") == "“quote”"
+    assert ensure_utf8("café") == "café"
+
+
+def test_ensure_utf8_bytes_input():
+    assert ensure_utf8("“smart”".encode("utf-8")) == "“smart”"
+
+
+def test_ensure_utf8_offset_count_matches_server():
+    # The whole point: one code point per character, so offsets line up.
+    recovered = ensure_utf8("A\xe2\x80\x9cB\xe2\x80\x9dC")
+    assert len(recovered) == 5  # A “ B ” C  (not 9)
+
+
+# ---------- _find_insertion_id (Issue 12: revise_change returned a stale id) ----
+
+def _editor_with_ranges(ranges):
+    ed = OverleafEditor.__new__(OverleafEditor)
+    ed.doc_state = lambda path, with_ranges=False: (None, None, None, ranges)
+    return ed
+
+
+def test_find_insertion_id_prefers_position_and_text():
+    ed = _editor_with_ranges({"changes": [
+        {"id": "AAA", "op": {"p": 10, "i": "same"}},
+        {"id": "BBB", "op": {"p": 40, "i": "same"}},
+    ]})
+    assert ed._find_insertion_id("f.tex", 40, "same") == "BBB"
+
+
+def test_find_insertion_id_falls_back_to_text():
+    ed = _editor_with_ranges({"changes": [{"id": "AAA", "op": {"p": 12, "i": "hello"}}]})
+    assert ed._find_insertion_id("f.tex", 999, "hello") == "AAA"  # position drifted
+
+
+def test_find_insertion_id_none_when_absent():
+    ed = _editor_with_ranges({"changes": [{"id": "AAA", "op": {"p": 1, "i": "x"}}]})
+    assert ed._find_insertion_id("f.tex", 1, "nope") is None
+
+
+# ---------- apply_text_ops ----------
 
 def test_apply_text_ops_insert_then_delete():
-    assert _apply_text_ops("hello", [{"p": 5, "i": " world"}]) == "hello world"
-    assert _apply_text_ops("hello world", [{"p": 5, "d": " world"}]) == "hello"
+    assert apply_text_ops("hello", [{"p": 5, "i": " world"}]) == "hello world"
+    assert apply_text_ops("hello world", [{"p": 5, "d": " world"}]) == "hello"
 
 
 def test_apply_text_ops_compound_left_to_right():
     # Ops apply in order; each position indexes the doc as it stands then.
     ops = [{"p": 0, "d": "ab"}, {"p": 0, "i": "XY"}]
-    assert _apply_text_ops("abcd", ops) == "XYcd"
+    assert apply_text_ops("abcd", ops) == "XYcd"
 
 
-# ---------- _transform_offset (the anchoring invariant) ----------
+# ---------- transform_offset (the anchoring invariant) ----------
 
 @pytest.mark.parametrize("offset,op,expected", [
     (10, {"p": 5, "i": "abc"}, 13),    # insert strictly before -> shift right
@@ -46,7 +101,7 @@ def test_apply_text_ops_compound_left_to_right():
     (10, {"p": 12, "d": "abc"}, 10),   # delete after -> unaffected
 ])
 def test_transform_offset_single(offset, op, expected):
-    assert _transform_offset(offset, [op]) == expected
+    assert transform_offset(offset, [op]) == expected
 
 
 def test_transform_offset_matches_real_edit():
@@ -54,8 +109,8 @@ def test_transform_offset_matches_real_edit():
     text = "line one\nCARET here\n"
     caret = text.index("CARET")
     op = {"p": 0, "i": "NEW FIRST LINE\n"}
-    moved = _transform_offset(caret, [op])
-    assert _apply_text_ops(text, [op])[moved:moved + 5] == "CARET"
+    moved = transform_offset(caret, [op])
+    assert apply_text_ops(text, [op])[moved:moved + 5] == "CARET"
 
 
 # ---------- offset <-> (row, col) round trip ----------
@@ -68,19 +123,19 @@ def test_transform_offset_matches_real_edit():
 def test_offset_rowcol_roundtrip(lines):
     text = "\n".join(lines)
     for offset in range(len(text) + 1):
-        row, col = _offset_to_rowcol(lines, offset)
-        assert _rowcol_to_offset(lines, row, col) == offset
+        row, col = offset_to_rowcol(lines, offset)
+        assert rowcol_to_offset(lines, row, col) == offset
 
 
-# ---------- _find_nth ----------
+# ---------- find_nth ----------
 
 def test_find_nth():
     text = "a.b.a.b"
-    assert _find_nth(text, "a", 1) == 0
-    assert _find_nth(text, "a", 2) == 4
-    assert _find_nth(text, "a", 3) == -1
-    assert _find_nth(text, "x", 1) == -1
-    assert _find_nth(text, "a", 0) == 0  # clamped to nth>=1
+    assert find_nth(text, "a", 1) == 0
+    assert find_nth(text, "a", 2) == 4
+    assert find_nth(text, "a", 3) == -1
+    assert find_nth(text, "x", 1) == -1
+    assert find_nth(text, "a", 0) == 0  # clamped to nth>=1
 
 
 def test_find_nth_from_searches_forward():
@@ -89,31 +144,31 @@ def test_find_nth_from_searches_forward():
     text = "END ... cursor ... END ... END"
     cursor = text.index("cursor")
     # First END is BEFORE the cursor; forward search must skip it.
-    assert _find_nth_from(text, "END", 1, cursor) == text.index("END", cursor)
-    assert _find_nth_from(text, "END", 1, cursor) > cursor
+    assert find_nth_from(text, "END", 1, cursor) == text.index("END", cursor)
+    assert find_nth_from(text, "END", 1, cursor) > cursor
     # nth counts occurrences at/after start.
     first_after = text.index("END", cursor)
-    assert _find_nth_from(text, "END", 2, cursor) == text.index("END", first_after + 1)
+    assert find_nth_from(text, "END", 2, cursor) == text.index("END", first_after + 1)
     # No occurrence at/after start -> -1 (even though one exists earlier).
-    assert _find_nth_from(text, "END", 1, len(text)) == -1
-    assert _find_nth_from("END nothing-after", "END", 1, 5) == -1
+    assert find_nth_from(text, "END", 1, len(text)) == -1
+    assert find_nth_from("END nothing-after", "END", 1, 5) == -1
 
 
 def test_find_nth_from_start_zero_matches_find_nth():
     text = "a.b.a.b"
     for nth in (1, 2, 3):
-        assert _find_nth_from(text, "a", nth, 0) == _find_nth(text, "a", nth)
+        assert find_nth_from(text, "a", nth, 0) == find_nth(text, "a", nth)
 
 
-# ---------- _clamp_span ----------
+# ---------- clamp_span ----------
 
 def test_clamp_span_orders_and_bounds():
-    assert _clamp_span(5, 2, 10) == (2, 5)
-    assert _clamp_span(-3, 20, 10) == (0, 10)
-    assert _clamp_span(4, 4, 10) == (4, 4)
+    assert clamp_span(5, 2, 10) == (2, 5)
+    assert clamp_span(-3, 20, 10) == (0, 10)
+    assert clamp_span(4, 4, 10) == (4, 4)
 
 
-# ---------- _diff_to_ops (rewrite -> minimal op) ----------
+# ---------- diff_to_ops (rewrite -> minimal op) ----------
 
 @pytest.mark.parametrize("old,new", [
     ("hello world", "hello brave world"),   # insert
@@ -124,8 +179,8 @@ def test_clamp_span_orders_and_bounds():
     ("same", "same"),                       # no change -> no ops
 ])
 def test_diff_to_ops_roundtrip(old, new):
-    ops = _diff_to_ops(old, new)
-    assert _apply_text_ops(old, ops) == new
+    ops = diff_to_ops(old, new)
+    assert apply_text_ops(old, ops) == new
     if old == new:
         assert ops == []
 
@@ -136,4 +191,4 @@ def test_diff_to_ops_fuzz_roundtrip():
     for _ in range(500):
         old = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
         new = "".join(rng.choice(alphabet) for _ in range(rng.randint(0, 40)))
-        assert _apply_text_ops(old, _diff_to_ops(old, new)) == new
+        assert apply_text_ops(old, diff_to_ops(old, new)) == new

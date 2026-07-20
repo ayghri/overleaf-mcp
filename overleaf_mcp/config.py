@@ -42,7 +42,9 @@ def state_dir() -> Path:
     """Directory holding auth/, run/ and agents/ selections (XDG state)."""
     if override := os.environ.get("OVERLEAF_STATE_DIR"):
         return Path(override)
-    base = os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state")
+    base = os.environ.get("XDG_STATE_HOME") or (
+        Path.home() / ".local" / "state"
+    )
     return Path(base) / "overleaf-mcp"
 
 
@@ -85,10 +87,16 @@ class Config:
             or glob.get("default_agent")
             or ""
         )
-        agent = _read_toml(cfg_dir / "agents" / f"{agent_id}.toml") if agent_id else {}
+        agent = (
+            _read_toml(cfg_dir / "agents" / f"{agent_id}.toml")
+            if agent_id
+            else {}
+        )
 
         base_url = (
-            os.environ.get("OVERLEAF_BASE_URL") or glob.get("base_url") or DEFAULT_BASE_URL
+            os.environ.get("OVERLEAF_BASE_URL")
+            or glob.get("base_url")
+            or DEFAULT_BASE_URL
         ).rstrip("/")
         project_id = (
             project_id
@@ -105,7 +113,9 @@ class Config:
         return cls(
             base_url=base_url,
             email=os.environ.get("OVERLEAF_EMAIL") or glob.get("email") or "",
-            password=os.environ.get("OVERLEAF_PASSWORD") or glob.get("password") or "",
+            password=os.environ.get("OVERLEAF_PASSWORD")
+            or glob.get("password")
+            or "",
             project_id=project_id,
             agent_id=agent_id,
             config_dir=cfg_dir,

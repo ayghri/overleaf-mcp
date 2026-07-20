@@ -132,3 +132,45 @@ def test_select_lines_clamps_out_of_range():
     out = _select_lines(lines, 0, 99)
     assert out["start_line"] == 1 and out["end_line"] == 2
     assert out["content"] == "a\nb"
+
+
+# ---------- read_file default line cap (per-call token budget) ----------
+
+def _read_client(lines):
+    class _E:
+        def is_doc(self, p):
+            return True
+        def live_doc(self, p):
+            return (lines, 7)
+        def entries(self):
+            return [{"path": "big.tex", "type": "doc"}]
+    c = OverleafClient.__new__(OverleafClient)
+    c.editor = lambda: _E()
+    return c
+
+
+def test_read_file_pages_large_doc():
+    from overleaf_mcp.client import _READ_PAGE_LINES
+    lines = [f"line{i}" for i in range(_READ_PAGE_LINES * 2 + 10)]  # 3 pages
+    client = _read_client(lines)
+    p1 = client.read_file("big.tex")  # default page 1
+    assert p1["page"] == 1 and p1["total_pages"] == 3
+    assert p1["truncated"] is True and p1["next_page"] == 2
+    assert p1["start_line"] == 1 and p1["end_line"] == _READ_PAGE_LINES
+    p2 = client.read_file("big.tex", page=2)
+    assert p2["start_line"] == _READ_PAGE_LINES + 1 and p2["next_page"] == 3
+    p3 = client.read_file("big.tex", page=3)
+    assert p3["page"] == 3 and "next_page" not in p3 and "truncated" not in p3
+
+
+def test_read_file_small_doc_single_page():
+    out = _read_client(["a", "b", "c"]).read_file("big.tex")
+    assert out["page"] == 1 and out["total_pages"] == 1
+    assert "truncated" not in out and "next_page" not in out
+
+
+def test_read_file_explicit_range_bypasses_paging():
+    from overleaf_mcp.client import _READ_PAGE_LINES
+    lines = [f"L{i}" for i in range(_READ_PAGE_LINES + 50)]
+    out = _read_client(lines).read_file("big.tex", start_line=5)
+    assert "page" not in out and "truncated" not in out  # explicit -> full remainder

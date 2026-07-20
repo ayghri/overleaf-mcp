@@ -11,8 +11,10 @@ Login is captcha-gated and the account's password is on a breach list, so
 Overleaf refuses headless/new-device login. Everything is also session-gated
 (`/project/:id`, compile, the websocket all need a session). So auth is a
 **one-time headed login** (a human solves the captcha) whose cookies are saved
-to `storage_state.json` and reused headlessly thereafter. Playwright is used
-*only* for that login; nothing else needs a browser.
+to `storage_state.json` and reused headlessly thereafter. Playwright is an
+**optional `login` extra** used *only* for that login (`auth.py`, which imports it
+lazily); the server never imports it, so a plain install and the Docker image ship
+no browser at all.
 
 ## Config & identity (per-agent)
 
@@ -42,13 +44,22 @@ browser:
   compile (`POST /project/:id/compile`), and fetching compile outputs
   (`.log`, `output.pdf`) from the CLSI domain with a `clsiserverid` param. A CSRF
   token is scraped from the dashboard when needed.
-- **Realtime websocket (`editor.py`)** — the legacy **Socket.IO 0.9** protocol
-  for the file tree, document content, and edits. `python-socketio` cannot speak
-  this v0.9 dialect, so a raw `websocket-client` is driven with a small frame
-  parser (`<type>:<id>:<endpoint>:<data>`; 1 connect, 2 heartbeat, 5 event,
-  6 ack) plus an ack registry. Flow: HTTP handshake → wss connect (server pushes
-  `joinProjectResponse` = file tree + `permissionsLevel`) → `joinDoc`
-  (lines + version + ranges) → `applyOtUpdate`.
+- **Realtime websocket** — the legacy **Socket.IO 0.9** protocol for the file
+  tree, document content, and edits. `python-socketio` cannot speak this v0.9
+  dialect, so a raw `websocket-client` is driven directly. This splits into two
+  layers:
+  - **`socketio.py`** — the transport: a `SocketIOClient` that owns the HTTP
+    handshake, the websocket, a receive thread, a small frame parser
+    (`<type>:<id>:<endpoint>:<data>`; 1 connect, 2 heartbeat, 5 event, 6 ack), an
+    ack registry (so an emitted event blocks for its reply), and heartbeats. It
+    knows nothing about documents; it hands inbound events to a subclass via
+    `_on_event`. Each received text frame is passed through `ensure_utf8`
+    (`textops.py`) because websocket-client returns the UTF-8 payload decoded as
+    latin-1 — left uncorrected, one code point per byte would inflate character
+    offsets past Overleaf's ShareJS positions and land edits on the wrong text.
+  - **`editor.py`** — the application layer, an `OverleafEditor(SocketIOClient)`.
+    Flow: handshake → wss connect (server pushes `joinProjectResponse` = file tree)
+    → `joinDoc` (lines + version + ranges) → `applyOtUpdate`.
 
 ## Live state (always current)
 
@@ -73,14 +84,16 @@ The bot account is `review` (where a plain op is rejected `not authorized`
 anyway), but even an account that *could* write directly would still only
 suggest. Review-only editing is an intentional safety constraint.
 
-Edits are expressed relative to a **cursor**, never line numbers:
+Edits are expressed relative to a **cursor**, never line numbers. The pure
+offset/OT/diff math lives in **`textops.py`** (shared, side-effect-free, and the
+main unit-test surface):
 
 - The cursor is a character **offset** (with a selection anchor). It is
-  **OT-transformed on every incoming edit** (`_transform_offset`), so it stays
+  **OT-transformed on every incoming edit** (`transform_offset`), so it stays
   pinned to its logical spot even while a human types above it.
 - Placement is content-based (`goto_text` finds text; `goto_file` for a line).
   `select_to_text` extends the selection to another piece of text, searching
-  **forward from the cursor** (`_find_nth_from`) — so a repeated anchor (e.g.
+  **forward from the cursor** (`find_nth_from`) — so a repeated anchor (e.g.
   `\end{proof}`) can't resolve an earlier occurrence and select *backward* over
   unrelated text. Backward selection needs an explicit `allow_backward`, and
   `max_chars` caps the size; the call returns `start`/`end`/`direction`.
@@ -89,7 +102,7 @@ Edits are expressed relative to a **cursor**, never line numbers:
   lines at its boundary; `delete_line_offset` / `replace_line_offset` operate on
   whole lines relative to the cursor's line, preserving line structure.
 - `edit_file` rewrites a whole document as a minimal character-level diff
-  (`_diff_to_ops`, fuzz-tested) so it becomes tight, reviewable suggestions.
+  (`diff_to_ops`, fuzz-tested) so it becomes tight, reviewable suggestions.
 - Overleaf's server-side OT also transforms concurrent ops, so a suggestion
   lands correctly rather than clobbering.
 - Withdrawing a suggestion (`undo_change`) reverses its op. Because Overleaf
@@ -100,43 +113,86 @@ Edits are expressed relative to a **cursor**, never line numbers:
 ## Multi-agent task inbox
 
 Several server instances can run at once — each an independent live connection,
-each with its own **bot id** (`OVERLEAF_BOT_ID`, else a random name). Work is
-assigned in `%%bot:`/`%%todo:` comment blocks that route only to the named bot
-(the README documents that format and workflow); `commands.py` parses them.
+each with its own **agent id** (`--agent-id`, else a random free name; unique
+among live agents — see the registry above). Work is assigned in
+`%%bot:`/`%%todo:` comment blocks that route only to the named agent (the README
+documents that format and workflow); `commands.py` parses them.
 
 The design point is that watching is **server-side**: `wait_for_command` blocks
-on the live subscription and returns the instant a new `%%todo:` for this bot
+on the live subscription and returns the instant a new `%%todo:` for this agent
 appears, so any client (Claude Code, OpenCode, Codex) watches by calling it in a
 loop — no client-side polling. `claim_command`/`complete_command` flip the
 block's marker (`%%todo:`→`%%doing:`→`%%done:`) by editing it as a tracked change.
 
-## Compile & screenshots
+## Compile, screenshots & binaries
 
-`compile_project` POSTs a draft compile (auto-compile on); outputs are fetched
-from `pdfDownloadDomain` with `clsiserverid`. `get_logs` parses the LaTeX log;
-`screenshot` renders a page of `output.pdf` with PyMuPDF (crisp, page-addressable
-— no browser).
+`compile_project` POSTs a compile (draft + auto-compile by default; `clean=True`
+forces a full rebuild of aux/BibTeX by disabling incremental compiles). Its
+response is **compact by default** — status, page count, and error/warning counts
+(folded in so a separate `get_logs` isn't needed) — with build id and output-file
+list only under `detail=True`. Outputs are fetched from `pdfDownloadDomain` with
+`clsiserverid`. `get_logs` parses the LaTeX log; `screenshot` renders a page of
+`output.pdf` with PyMuPDF (page-addressable, no browser) and returns an image, or
+writes it to a file with `save_to_path=True` (≈0 context when viewing isn't
+needed). `download_file` fetches an uploaded binary via `/project/:id/file/:id`
+and writes it under the state dir — returning the path, never bytes in context.
 
 ## Tools
 
-The tools fall into five groups: **projects** (list/select), **read/inspect**
-(`list_files`, `search`, `read_file`, `list_changes`), **cursor-anchored tracked
-edits** (`goto_*`, `select_to_text`, `insert_at_cursor`, delete/replace,
-`edit_file`, `undo_change`/`revise_change`), the **task inbox** (`whoami`,
-`wait_for_command`, claim/complete), **compile/output** (`compile_project`,
-`get_logs`, `get_page_count`, `screenshot`), and **help** (`report_issue`, which
-formats a GitHub issue with non-sensitive diagnostics but never submits it — no
-credentials or network to GitHub from the server). The README's *Tools* tables
-are the authoritative list of every tool and its signature.
+The tools fall into groups: **projects** (list/select), **read/inspect**
+(`list_files`, `search`, `read_file`, `download_file`, `list_changes`),
+**cursor-anchored tracked edits** (`goto_*`, `select_to_text`, `insert_at_cursor`,
+delete/replace, `edit_file`, `undo_change`/`revise_change`), the **task inbox**
+(`whoami`, `wait_for_command`, claim/complete), **compile/output**
+(`compile_project`, `get_logs`, `get_page_count`, `screenshot`), and
+**server/help** (`server_info` for the running build/version/tool set;
+`report_issue`, which formats a GitHub issue with non-sensitive diagnostics via
+`github.py` but never submits it — no credentials or network to GitHub). The
+README's *Tools* tables are the authoritative list of every tool and signature.
+
+### Context budget
+
+Tool metadata and responses are kept small so the agent has room for the
+manuscript. `INSTRUCTIONS` is a few lines and each tool docstring is one or two
+sentences (the standing schema is ~4k tokens, not ~25k). Responses are bounded by
+default: `read_file` serves 100-line **pages** (`page` selects one; a range or
+`max_chars` bypasses it), `search` returns a capped number of hits with each line
+truncated, `list_changes` shows short text previews unless `full=True`, and
+binaries/large PDFs are handed back as file paths rather than base64.
+
+## Components (layering)
+
+Each module owns one concern; the arrows are the dependency direction (the
+README's *Layout* lists every file):
+
+```
+server.py      MCP tools (thin) + CLI
+   │
+client.py      facade: projects, files, search, compile/logs/screenshot, inbox
+   │  ├── registry.py   live agent registry + conflict guard (no client needed)
+   │  ├── github.py      report_issue builder (pure, no network)
+   │  ├── session.py     cookie-backed httpx + CSRF
+   │  └── editor.py      subscription, cursor, tracked edits   ── app layer
+   │          ├── socketio.py   Socket.IO 0.9 transport         ── base class
+   │          └── textops.py    pure text/OT/cursor helpers     ── shared, tested
+   config.py    XDG config/state, agent-id resolution      auth.py   headed login
+```
+
+The split that matters most: `editor.py` is the **application** layer and
+subclasses the `socketio.py` **transport**, while both lean on the pure,
+side-effect-free `textops.py` — so the wire protocol, the OT math, and the
+document logic can each be read (and tested) in isolation.
 
 ## Threads & locks (per connection)
 
-- **receive thread** — parses frames, resolves acks, applies subscription
-  updates, transforms the cursor.
-- **sync worker thread** — initial subscribe-all + background re-join of drifted
-  docs; also the wake source for `wait_for_command`.
-- `_send_lock` serializes websocket sends; `_doc_lock` serializes
-  joinDoc/applyOtUpdate; `_change_cond` signals long-poll waiters.
+- **receive thread** (`socketio.py`) — parses frames, resolves acks, and calls the
+  editor's `_on_event`, which applies subscription updates and transforms the
+  cursor.
+- **sync worker thread** (`editor.py`) — initial subscribe-all + background re-join
+  of drifted docs; also the wake source for `wait_for_command`.
+- `_send_lock` (transport) serializes websocket sends and `_lock` guards the ack
+  registry; `_doc_lock` serializes joinDoc/applyOtUpdate; `_change_cond` signals
+  long-poll waiters.
 
 ## Session lifecycle
 

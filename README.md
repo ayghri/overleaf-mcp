@@ -59,7 +59,7 @@ file:
 
 ```toml
 # ~/.config/overleaf-mcp/agents/writer.toml   (optional)
-project_id = "6a01981e42512c82cf209330"
+project_id = "<your-project-id>"   # from the project URL, or list_projects
 ```
 
 Any setting can be overridden by an env var (`OVERLEAF_BASE_URL`,
@@ -252,11 +252,12 @@ so tasks fan out cleanly.
 |------|-------------|
 | `list_files` | List project files from the live file tree (path, type) |
 | `search(query, path?, regex?, ignore_case?, context?, max_results?)` | Find text across docs — matching lines (doc + line), not whole files. `path` accepts a single doc or a directory prefix (e.g. `sections`) |
-| `read_file(path, start_line?, end_line?)` | Read a doc live (does not move the cursor) |
-| `compile_project(root_doc_id?, draft?)` | Trigger a compile, return status + page count |
+| `read_file(path, start_line?, end_line?, max_chars?)` | Read a doc live (does not move the cursor); `max_chars` caps output |
+| `download_file(path, max_bytes?)` | Download a binary file to a local path (returns the path, not bytes) |
+| `compile_project(root_doc_id?, draft?, clean?, detail?)` | Compile → status, pages, error/warning counts. `clean` forces a full rebuild; `detail` adds build id + output files |
 | `get_logs(kind=errors\|all\|raw)` | Parsed compile errors/warnings |
 | `get_page_count()` | Pages in the last compiled PDF |
-| `screenshot(page=1, dpi=130)` | PNG of a rendered PDF page |
+| `screenshot(page=1, dpi=130, save_to_path?)` | Rendered PDF page as an image; `save_to_path` writes it to a file (≈0 context) instead |
 | `list_changes(path)` | Pending tracked-change suggestions + comments |
 
 **Edit** — cursor-based, anchored to content (submitted as tracked-change suggestions):
@@ -278,6 +279,7 @@ so tasks fan out cleanly.
 
 | Tool | Description |
 |------|-------------|
+| `server_info()` | Version, git commit, runtime, and live tool set of this server (confirm what's loaded without restarting) |
 | `report_issue(title, body, kind=bug\|feature\|question, labels?)` | Prepare a GitHub issue for [ayghri/overleaf-mcp](https://github.com/ayghri/overleaf-mcp) with diagnostics — returns a prefilled `url` + `gh_command`; **does not submit** (no doc content or project id included) |
 
 ## Typical workflow
@@ -355,9 +357,13 @@ overleaf_mcp/
   config.py    XDG config/state, global + per-agent files, agent-id resolution
   auth.py      One-time headed login -> state auth/storage_state.json
   session.py   Cookie-backed HTTP session + CSRF handling
-  editor.py    Socket.IO 0.9 client: live subscription, OT-anchored cursor, tracked edits
+  socketio.py  Legacy Socket.IO 0.9 transport (handshake, frames, acks, emit)
+  textops.py   Pure text/OT/cursor helpers (apply/transform ops, offsets, diff)
+  editor.py    Live subscription, content-anchored cursor, tracked edits (on socketio + textops)
   commands.py  Parse %%bot / %%todo task blocks from the document
-  client.py    Projects, files, search, compile/logs/screenshot, editing, inbox, agent registry
+  registry.py  Live agent registry (who's running, on what project; conflict guard)
+  github.py    Prepare (not submit) a GitHub issue for report_issue
+  client.py    Projects, files, search, compile/logs/screenshot, editing facade, inbox
   server.py    FastMCP server (stdio): tools + CLI (--agent-id / --project / --auth-file / --list-agents)
 tests/         Offline unit suite (pytest)
 docs/ARCHITECTURE.md

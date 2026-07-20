@@ -42,7 +42,9 @@ class OverleafSession:
             if cookie["domain"].endswith("overleaf.com")
         }
         if "overleaf_session2" not in cookies:
-            raise AuthError("Session file has no overleaf_session2 cookie; re-login.")
+            raise AuthError(
+                "Session file has no overleaf_session2 cookie; re-login."
+            )
 
         self.http = httpx.Client(
             base_url=cfg.base_url,
@@ -61,7 +63,10 @@ class OverleafSession:
         return response
 
     def post_json(self, url: str, payload: dict, **kwargs) -> httpx.Response:
-        headers = {"X-CSRF-Token": self.csrf_token(), "Content-Type": "application/json"}
+        headers = {
+            "X-CSRF-Token": self.csrf_token(),
+            "Content-Type": "application/json",
+        }
         headers.update(kwargs.pop("headers", {}))
         response = self.http.post(url, headers=headers, json=payload, **kwargs)
         self._raise_if_unauthenticated(response)
@@ -82,7 +87,9 @@ class OverleafSession:
         response.raise_for_status()
         match = _CSRF_PATTERN.search(response.text)
         if not match:
-            raise AuthError("Could not find CSRF token; session likely expired.")
+            raise AuthError(
+                "Could not find CSRF token; session likely expired."
+            )
         self._csrf_token = match.group(1)
         self._csrf_fetched_at = time.time()
         return self._csrf_token
