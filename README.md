@@ -20,6 +20,7 @@ control and accept or reject the changes in Overleaf.
 
 - List and switch between projects.
 - Search and read live LaTeX sources without downloading whole files.
+- Read review comment threads together with their source anchors.
 - Add, replace, revise, or withdraw tracked suggestions.
 - Follow concurrent human edits through Overleaf's live document channel.
 - Compile in draft or clean mode and report errors and warnings.

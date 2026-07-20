@@ -152,7 +152,8 @@ and writes it under the state dir — returning the path, never bytes in context
 ## Tools
 
 The tools fall into groups: **projects** (list/select), **read/inspect**
-(`list_files`, `create_file`, `search`, `read_file`, `download_file`, `list_changes`),
+(`list_files`, `create_file`, `search`, `read_file`, `download_file`, `list_changes`,
+`list_comments`),
 **cursor-anchored tracked edits** (`goto_*`, `select_to_text`, `insert_at_cursor`,
 delete/replace, `edit_file`, `undo_change`/`revise_change`), the **task inbox**
 (`whoami`, `wait_for_command`, claim/complete), **compile/output**

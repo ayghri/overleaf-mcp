@@ -29,6 +29,7 @@ from .registry import AgentConflict
 from .registry import read_live_agents
 from .session import AuthError
 from .session import OverleafSession
+from .textops import utf16_index_to_py
 
 # Page size (lines) for an unbounded read_file, to bound per-call context.
 _READ_PAGE_LINES = 100
@@ -271,6 +272,136 @@ class OverleafClient:
 
     def list_changes(self, path: str, full: bool = False) -> dict:
         return self.editor().list_changes(path, full)
+
+    def list_comments(
+        self,
+        path: str | None = None,
+        author: str | None = None,
+        include_resolved: bool = False,
+        full: bool = False,
+        max_results: int = 100,
+    ) -> dict:
+        """Read Overleaf review comment threads and their source anchors.
+
+        Comment ranges arrive with the live document state, while message text
+        is served by the project threads endpoint.  Joining the two here keeps
+        the MCP response document-aware and avoids exposing unrelated threads.
+        """
+        self._require_project()
+        if max_results < 1:
+            raise ValueError("max_results must be at least 1")
+
+        editor = self.editor()
+        if path is not None:
+            if not editor.is_doc(path):
+                raise FileNotFoundError(f"Document {path!r} not found")
+            paths = [path]
+        else:
+            paths = [entry["path"] for entry in editor.entries() if entry["type"] == "doc"]
+
+        response = self.session.get(f"/project/{self._project_id}/threads")
+        response.raise_for_status()
+        threads = response.json()
+        if not isinstance(threads, dict):
+            raise ValueError("Overleaf returned an invalid comment-thread payload")
+
+        author_query = author.casefold().strip() if author else None
+        comments: list[dict] = []
+        total_matches = 0
+        unresolved_count = 0
+
+        for doc_path in paths:
+            _, lines, version, ranges = editor.doc_state(doc_path, with_ranges=True)
+            text = "\n".join(lines)
+            for comment_range in ranges.get("comments", []):
+                op = comment_range.get("op", {})
+                # op.t is the canonical thread id; fall back to the range id.
+                comment_id = op.get("t") or comment_range.get("id")
+                thread = threads.get(comment_id, {})
+                messages = thread.get("messages", [])
+                resolved = bool(thread.get("resolved", False))
+                if resolved and not include_resolved:
+                    continue
+
+                if author_query:
+                    authors = []
+                    for message in messages:
+                        user = message.get("user") or {}
+                        authors.append(
+                            " ".join(
+                                str(value)
+                                for value in (
+                                    user.get("first_name"),
+                                    user.get("last_name"),
+                                    user.get("email"),
+                                    message.get("user_id"),
+                                )
+                                if value
+                            ).casefold()
+                        )
+                    if not any(author_query in value for value in authors):
+                        continue
+
+                total_matches += 1
+                if not resolved:
+                    unresolved_count += 1
+                if len(comments) >= max_results:
+                    continue
+
+                wire_position = op.get("p", 0)
+                position = utf16_index_to_py(text, wire_position)
+                anchor = op.get("c", "")
+                if not full and len(anchor) > 160:
+                    anchor = anchor[:160] + "…"
+
+                message_entries = []
+                for message in messages:
+                    user = message.get("user") or {}
+                    name = " ".join(
+                        str(value)
+                        for value in (user.get("first_name"), user.get("last_name"))
+                        if value
+                    ) or None
+                    content = message.get("content", "")
+                    if not full and len(content) > 500:
+                        content = content[:500] + "…"
+                    entry = {"author": name, "content": content}
+                    if full:
+                        entry.update(
+                            id=message.get("id"),
+                            author_id=message.get("user_id"),
+                            timestamp=message.get("timestamp"),
+                        )
+                    message_entries.append(entry)
+
+                entry = {
+                    "id": comment_id,
+                    "doc": doc_path,
+                    "line": text.count("\n", 0, min(position, len(text))) + 1,
+                    "anchor": anchor,
+                    "resolved": resolved,
+                    "messages": message_entries,
+                }
+                if full:
+                    entry.update(
+                        position=position,
+                        wire_position=wire_position,
+                        document_version=version,
+                        resolved_at=thread.get("resolved_at"),
+                        resolved_by_user_id=thread.get("resolved_by_user_id"),
+                    )
+                comments.append(entry)
+
+        return {
+            "path": path,
+            "author": author,
+            "include_resolved": include_resolved,
+            "count": len(comments),
+            "total_matches": total_matches,
+            "unresolved_count": unresolved_count,
+            "truncated": total_matches > len(comments),
+            "comments": comments,
+        }
 
     def undo_change(
         self, path: str, change_id: str, expect_chars: int | None = None

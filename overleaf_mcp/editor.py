@@ -392,14 +392,35 @@ class OverleafEditor(SocketIOClient):
         }
         return doc_id, lines, version, ranges
 
+    def member_names(self) -> dict[str, str]:
+        """Map collaborator user_id -> display name (from joinProjectResponse)."""
+        project = self.project or {}
+        people = list(project.get("members", []))
+        if project.get("owner"):
+            people.append(project["owner"])
+        names: dict[str, str] = {}
+        for person in people:
+            user_id = person.get("_id")
+            if not user_id:
+                continue
+            full_name = " ".join(
+                str(part)
+                for part in (person.get("first_name"), person.get("last_name"))
+                if part
+            )
+            names[user_id] = full_name or person.get("email") or user_id
+        return names
+
     def list_changes(self, path: str, full: bool = False) -> dict:
         """Summarize the pending tracked changes and comments on a document.
 
-        Compact by default (id, type, line, length, short text preview); pass
-        full=True for the complete inserted/deleted text plus position/author/ts.
+        Each change carries the suggesting collaborator's `author` name (so you can
+        see who reviewed). Compact by default (id, type, line, author, length, short
+        text preview); full=True adds the complete text plus position/author_id/ts.
         """
         _, lines, version, ranges = self.doc_state(path, with_ranges=True)
         text = "\n".join(lines)
+        names = self.member_names()
 
         def summarize(change: dict) -> dict:
             op = change.get("op", {})
@@ -411,15 +432,16 @@ class OverleafEditor(SocketIOClient):
                 kind, content = "delete", op["d"]
             else:
                 kind, content = "unknown", ""
+            metadata = change.get("metadata", {})
             entry = {
                 "id": change.get("id"),
                 "type": kind,
                 "line": text.count("\n", 0, min(position, len(text))) + 1,
+                "author": names.get(metadata.get("user_id")),
                 "length": len(content),
                 "text": content if full or len(content) <= 80 else content[:80] + "…",
             }
             if full:
-                metadata = change.get("metadata", {})
                 entry["position"] = position
                 entry["wire_position"] = wire_position
                 entry["author_id"] = metadata.get("user_id")

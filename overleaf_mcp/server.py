@@ -137,10 +137,26 @@ def download_file(path: str, max_bytes: int = 10_485_760) -> dict:
 
 @mcp.tool()
 def list_changes(path: str, full: bool = False) -> dict:
-    """List pending tracked-change suggestions on a doc (id, type, line, length, text
-    preview). full=True adds complete text + position/author/ts. Use an id with
-    undo_change / revise_change."""
+    """List pending tracked-change suggestions on a doc (id, type, line, author name,
+    length, text preview) — including other collaborators' suggestions. full=True
+    adds complete text + position/author_id/ts. Use an id with undo/revise_change."""
     return client().list_changes(path, full)
+
+
+@mcp.tool()
+def list_comments(
+    path: str | None = None,
+    author: str | None = None,
+    include_resolved: bool = False,
+    full: bool = False,
+    max_results: int = 100,
+) -> dict:
+    """Read review comments with document anchors and thread text. Omit path to
+    scan all text documents; author filters by name, email, or user id. Resolved
+    threads are hidden unless include_resolved=True; full=True adds ids and times."""
+    return client().list_comments(
+        path, author, include_resolved, full, max_results
+    )
 
 
 # ---------- cursor-anchored tracked edits ----------
