@@ -52,7 +52,7 @@ def client() -> OverleafClient:
 
 @mcp.tool()
 def list_projects(detail: bool = False) -> list[dict]:
-    """List projects. detail=True adds timestamps and archival state."""
+    """List joined projects and pending invitations. detail=True adds metadata."""
     return client().list_projects(detail)
 
 
@@ -66,6 +66,12 @@ def current_project() -> dict:
 def select_project(project_id: str) -> dict:
     """Switch the active project (persisted for this agent). Ids from list_projects."""
     return client().set_project(project_id)
+
+
+@mcp.tool()
+def accept_project_invite(project_id: str) -> dict:
+    """Approve and join one pending project invitation by id from list_projects."""
+    return client().accept_project_invite(project_id)
 
 
 # ---------- read / inspect ----------

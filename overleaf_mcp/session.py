@@ -9,6 +9,7 @@ dashboard when needed.
 import json
 import re
 import time
+from html.parser import HTMLParser
 
 import httpx
 
@@ -21,6 +22,36 @@ _REDIRECT_CODES = (301, 302, 303, 307, 308)
 
 class AuthError(RuntimeError):
     """The saved session is missing or has expired."""
+
+
+class _MetaParser(HTMLParser):
+    """Collects named meta content from an Overleaf-rendered page."""
+
+    def __init__(self):
+        super().__init__()
+        self.values: dict[str, str] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag != "meta":
+            return
+        attributes = dict(attrs)
+        name = attributes.get("name")
+        content = attributes.get("content")
+        if name is not None and content is not None:
+            self.values[name] = content
+
+
+def _parse_json_meta(page: str, name: str):
+    """Returns one JSON-valued meta tag, or the tag's natural empty value."""
+    parser = _MetaParser()
+    parser.feed(page)
+    raw = parser.values.get(name)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid JSON in dashboard meta tag {name!r}") from error
 
 
 class OverleafSession:
@@ -71,6 +102,12 @@ class OverleafSession:
         response = self.http.post(url, headers=headers, json=payload, **kwargs)
         self._raise_if_unauthenticated(response)
         return response
+
+    def dashboard_json(self, name: str):
+        """Fetches a JSON-valued meta tag from the authenticated dashboard."""
+        response = self.get("/project")
+        response.raise_for_status()
+        return _parse_json_meta(response.text, name)
 
     def csrf_token(self, force: bool = False) -> str:
         """Return a cached CSRF token, refetching it from the dashboard as needed.

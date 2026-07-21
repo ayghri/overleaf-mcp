@@ -16,6 +16,7 @@ import time
 from dataclasses import dataclass
 from dataclasses import field
 from pathlib import Path
+from urllib.parse import quote
 
 import fitz  # PyMuPDF
 
@@ -41,6 +42,17 @@ class CompileResult:
     output_files: list[dict] = field(default_factory=list)
     pdf_download_domain: str = ""
     clsi_server_id: str = ""
+
+
+@dataclass(frozen=True)
+class ProjectInvite:
+    """A pending project invitation discovered in dashboard notifications."""
+
+    project_id: str
+    name: str | None
+    invited_by: str | None
+    expires: str | None
+    token: str
 
 
 class OverleafClient:
@@ -123,13 +135,14 @@ class OverleafClient:
         return self._project_id
 
     def list_projects(self, detail: bool = False) -> list[dict]:
-        """List projects, omitting archival metadata unless detail is requested."""
+        """List joined projects and pending invitations."""
         response = self.session.post_json("/api/project", {})
         if response.status_code != 200:
             raise AuthError(
                 f"list projects failed: HTTP {response.status_code}"
             )
-        projects: list[tuple[str, dict]] = []
+        joined: list[tuple[str, dict]] = []
+        joined_ids: set[str] = set()
         for project in response.json().get("projects", []):
             project_id = project.get("id") or project.get("_id")
             item = {
@@ -137,6 +150,7 @@ class OverleafClient:
                 "name": project.get("name"),
                 "access_level": project.get("accessLevel"),
                 "active": project_id == self._project_id,
+                "status": "joined",
             }
             if detail:
                 item.update(
@@ -144,13 +158,123 @@ class OverleafClient:
                     archived=project.get("archived", False),
                     trashed=project.get("trashed", False),
                 )
-            projects.append((project.get("lastUpdated") or "", item))
+            joined.append((project.get("lastUpdated") or "", item))
             if project_id:
+                joined_ids.add(project_id)
                 self._project_meta[project_id] = {
                     "name": project.get("name"),
                     "access_level": project.get("accessLevel"),
                 }
-        return [item for _, item in sorted(projects, reverse=True, key=lambda pair: pair[0])]
+
+        pending = []
+        for invitation in self._pending_project_invites():
+            if invitation.project_id in joined_ids:
+                continue
+            item = {
+                "id": invitation.project_id,
+                "name": invitation.name,
+                "access_level": None,
+                "active": False,
+                "status": "pending",
+            }
+            if detail:
+                item.update(
+                    invited_by=invitation.invited_by,
+                    expires=invitation.expires,
+                )
+            pending.append(item)
+        pending.sort(key=lambda item: (item["name"] or "").casefold())
+        recent_joined = [
+            item
+            for _, item in sorted(joined, reverse=True, key=lambda pair: pair[0])
+        ]
+        return pending + recent_joined
+
+    def _pending_project_invites(self) -> list[ProjectInvite]:
+        """Read pending project invitations embedded in dashboard notifications."""
+        notifications = self.session.dashboard_json("ol-notifications") or []
+        if not isinstance(notifications, list):
+            raise RuntimeError("Overleaf dashboard notifications were not a list")
+
+        invitations = []
+        for notification in notifications:
+            if not isinstance(notification, dict):
+                continue
+            if notification.get("templateKey") != "notification_project_invite":
+                continue
+            options = notification.get("messageOpts")
+            if not isinstance(options, dict):
+                continue
+            project_id = options.get("projectId")
+            token = options.get("token")
+            if not isinstance(project_id, str) or not isinstance(token, str):
+                continue
+            invitations.append(
+                ProjectInvite(
+                    project_id=project_id,
+                    name=options.get("projectName"),
+                    invited_by=options.get("userName"),
+                    expires=notification.get("expires"),
+                    token=token,
+                )
+            )
+        return invitations
+
+    def accept_project_invite(self, project_id: str) -> dict:
+        """Accept one pending invitation and confirm the project is joined."""
+        project_id = project_id.strip()
+        if not project_id:
+            raise ValueError("project_id must not be empty")
+
+        invitation = next(
+            (
+                invitation
+                for invitation in self._pending_project_invites()
+                if invitation.project_id == project_id
+            ),
+            None,
+        )
+        if invitation is None:
+            joined = next(
+                (
+                    project
+                    for project in self.list_projects()
+                    if project["id"] == project_id and project["status"] == "joined"
+                ),
+                None,
+            )
+            if joined is not None:
+                return {**joined, "accepted": False, "already_joined": True}
+            raise FileNotFoundError(
+                f"No pending invitation for project {project_id!r}. "
+                "Use list_projects to see pending ids."
+            )
+
+        endpoint = (
+            f"/project/{quote(invitation.project_id, safe='')}/invite/token/"
+            f"{quote(invitation.token, safe='')}/accept"
+        )
+        response = self.session.post_json(endpoint, {})
+        # overleaf.com currently completes the join with a 302 to the project;
+        # the session layer has already rejected redirects back to login.
+        if not (200 <= response.status_code < 300 or response.status_code in (302, 303)):
+            raise RuntimeError(
+                f"accept project invitation failed: HTTP {response.status_code}"
+            )
+
+        joined = next(
+            (
+                project
+                for project in self.list_projects()
+                if project["id"] == project_id and project["status"] == "joined"
+            ),
+            None,
+        )
+        if joined is None:
+            raise RuntimeError(
+                "Overleaf accepted the invitation but did not list the project as joined"
+            )
+        return {**joined, "accepted": True, "already_joined": False}
 
     def current_project(self) -> dict:
         """Return the active project's id, plus name/access (from a cached lookup).
@@ -180,9 +304,13 @@ class OverleafClient:
                 raise FileNotFoundError(
                     f"Project {project_id!r} not found. Use list_projects to see ids."
                 )
+            if by_id[project_id]["status"] == "pending":
+                raise PermissionError(
+                    f"Project {project_id!r} is pending. Call accept_project_invite first."
+                )
             name = by_id[project_id]["name"]
             access_level = by_id[project_id]["access_level"]
-        except FileNotFoundError:
+        except (FileNotFoundError, PermissionError):
             raise
         except Exception:
             pass  # Validation is best-effort; still allow the switch.

@@ -110,6 +110,26 @@ def test_find_insertion_id_none_when_absent():
     assert ed._find_insertion_id("f.tex", 1, "nope") is None
 
 
+# ---------- list_changes attributes suggestions to collaborator names ----------
+
+def test_list_changes_resolves_author_names():
+    ed = OverleafEditor.__new__(OverleafEditor)
+    ed.project = {
+        "members": [{"_id": "u1", "first_name": "Ada", "last_name": "L"}],
+        "owner": {"_id": "u2", "first_name": "Bob", "last_name": "K"},
+    }
+    ranges = {"changes": [
+        {"id": "c1", "op": {"p": 0, "i": "hi"}, "metadata": {"user_id": "u2"}},
+        {"id": "c2", "op": {"p": 5, "d": "x"}, "metadata": {"user_id": "u1"}},
+        {"id": "c3", "op": {"p": 1, "i": "y"}, "metadata": {"user_id": "stranger"}},
+    ]}
+    ed.doc_state = lambda path, with_ranges=False: ("d", ["line one two"], 3, ranges)
+    by_id = {c["id"]: c for c in ed.list_changes("f.tex")["changes"]}
+    assert by_id["c1"]["author"] == "Bob K"           # owner
+    assert by_id["c2"]["author"] == "Ada L"           # member
+    assert by_id["c3"]["author"] is None              # unknown user -> None, not a crash
+
+
 # ---------- apply_text_ops ----------
 
 def test_apply_text_ops_insert_then_delete():

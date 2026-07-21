@@ -18,7 +18,7 @@ control and accept or reject the changes in Overleaf.
 
 ## What it can do
 
-- List and switch between projects.
+- List joined projects and pending invitations, accept an invitation, and switch projects.
 - Search and read live LaTeX sources without downloading whole files.
 - Read review comment threads together with their source anchors.
 - Add, replace, revise, or withdraw tracked suggestions.
@@ -145,6 +145,9 @@ Ask the agent to initialize the workflow and select a project:
 
 > Use the Overleaf MCP. Call `workflow_help`, list my projects, and select the
 > project named KATA.
+
+`list_projects` labels each result as `joined` or `pending`. Use
+`accept_project_invite` with a pending project id before selecting it.
 
 After selection, ordinary requests are enough:
 

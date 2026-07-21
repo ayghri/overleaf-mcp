@@ -41,7 +41,8 @@ Once authenticated, the bot uses the session cookies over two channels — no
 browser:
 
 - **HTTP (`httpx`, `session.py`)** — the dashboard/project list (`/api/project`),
-  compile (`POST /project/:id/compile`), and fetching compile outputs
+  pending invitation notifications and explicit acceptance, compile
+  (`POST /project/:id/compile`), and fetching compile outputs
   (`.log`, `output.pdf`) from the CLSI domain with a `clsiserverid` param. A CSRF
   token is scraped from the dashboard when needed.
 - **Realtime websocket** — the legacy **Socket.IO 0.9** protocol for the file
@@ -151,7 +152,7 @@ and writes it under the state dir — returning the path, never bytes in context
 
 ## Tools
 
-The tools fall into groups: **projects** (list/select), **read/inspect**
+The tools fall into groups: **projects** (list/accept invitation/select), **read/inspect**
 (`list_files`, `create_file`, `search`, `read_file`, `download_file`, `list_changes`,
 `list_comments`),
 **cursor-anchored tracked edits** (`goto_*`, `select_to_text`, `insert_at_cursor`,
