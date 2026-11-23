@@ -14,7 +14,9 @@ stack, and this file works on its own.
 import asyncio
 from pathlib import Path
 
-_USER_ID_META = "() => document.querySelector('meta[name=ol-user_id]')?.content || ''"
+_USER_ID_META = (
+    "() => document.querySelector('meta[name=ol-user_id]')?.content || ''"
+)
 
 
 async def interactive_login(
@@ -51,7 +53,10 @@ async def interactive_login(
         except Exception:
             pass  # Leave the form for the user to fill manually.
 
-        print("Complete the login in the browser (solve captcha, sign in)...", flush=True)
+        print(
+            "Complete the login in the browser (solve captcha, sign in)...",
+            flush=True,
+        )
         try:
             await _wait_for_authentication(page, base_url, timeout_s)
         except TimeoutError:
@@ -94,13 +99,18 @@ def login_cli() -> None:
         prog="overleaf-mcp-login", description="Headed one-time Overleaf login."
     )
     parser.add_argument(
-        "--auth-file", default=None,
+        "--auth-file",
+        default=None,
         help="where to save the session; defaults to the XDG state dir. Use the "
-             "same path you pass to `overleaf-mcp --auth-file`.",
+        "same path you pass to `overleaf-mcp --auth-file`.",
     )
     args = parser.parse_args()
     cfg = Config.load(storage_state=args.auth_file)
-    asyncio.run(interactive_login(cfg.base_url, cfg.email, cfg.password, cfg.storage_state))
+    asyncio.run(
+        interactive_login(
+            cfg.base_url, cfg.email, cfg.password, cfg.storage_state
+        )
+    )
 
 
 if __name__ == "__main__":

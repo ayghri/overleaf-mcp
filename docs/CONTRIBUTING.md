@@ -94,7 +94,7 @@ particular, preserve these invariants:
 5. Context is a resource. Tool descriptions must stay short, reads and searches
    must be bounded, and binary data should be returned as local artifact paths.
 6. Shared workflow guidance belongs in `workflow_help`. Do not add global
-   FastMCP instructions because some MCP hosts repeat them for every tool.
+   MCP server instructions because some MCP hosts repeat them for every tool.
 
 ## Adding or changing an MCP tool
 
@@ -124,6 +124,86 @@ run mutation probes on a paper or another user project.
 Transport changes should test ASCII, accented text, smart punctuation, CJK, and
 the explicit rejection of astral insertion text such as emoji. OT tests should
 cover compound insert/delete operations and invalid UTF-16 boundaries.
+
+### Browser integration probes
+
+After `overleaf-mcp-login`, run the read-only probe from the repository root:
+
+```bash
+python scripts/probe_browser.py
+```
+
+It opens only the project named `MCPTest`, waits for its application-owned
+CodeMirror view and Reviewing control, and reads the live document model five
+times. Output contains hashes, sizes, timings, and API capabilities; it omits
+document bodies and project/account identifiers. Playwright and Chromium must
+be installed as described in the README.
+
+To test a real tracked insertion and its withdrawal:
+
+```bash
+python scripts/probe_browser_edit.py
+```
+
+This probe refuses a document with pending suggestions. It opens a second browser
+context with the same saved account, verifies exact cursor-position delivery,
+inserts a unique LaTeX comment through the real editor, and verifies a persisted
+suggestion and the second browser's live text update. A stale-hash mutation in
+that second browser must fail. Cleanup reverses only the unique insertion and
+checks the original text hash and zero pending suggestions. It never accepts or
+rejects suggestions. If interrupted, inspect `MCPTest` before rerunning; do not
+remove unrelated changes to make the guard pass.
+
+Validated in `MCPTest`: warm model reads took 0.43–0.65 ms with no page requests
+in one five-read sample; browser/project startup took about 2 seconds. A tracked
+local transaction returned in about 12 ms. These are exploratory local timings,
+not end-to-end save latency or performance guarantees. Independent `/ranges`
+reads verify persistence in the test only; they are not the proposed production
+read path. A transport acknowledgement alone is not proof of saving.
+
+These probes validate the active document and collaboration events. Background
+models for other files, production save/error notifications, recovery, and
+visual presence from a different account still require integration work. The
+MCP's existing editing backend is unchanged by the probes.
+
+For a manual presence check, `python scripts/live_browser_presence.py` keeps one
+browser connected until its stdin receives `{"action":"quit"}` or closes. Its
+lock rejects a second instance before browser launch. Reuse the running session;
+if a restart is necessary, close the old browser first. The automated edit probe
+uses an observer solely for integration assertions; do not run it alongside a
+manual presence check. The live harness also supports `find_headings` and
+hash-guarded `replace_heading`; requested edits remain pending for owner review.
+
+The same process exposes a local control API. Use normal Python from the repo
+checkout, without importing Playwright or installing an MCP client SDK:
+
+```python
+from overleaf_mcp.control import Client
+
+client = Client()
+print(client.call("status"))
+snapshot = client.read_file("main.tex", start_line=70, end_line=80)
+result = client.replace_text(
+    "main.tex",
+    old_text="This is the first line of the intro section.",
+    new_text="This is the first line of the introduction section.",
+    expected_hash=snapshot["hash"],
+)
+```
+
+`Client` uses only standard-library modules and works with `python -S`. It
+discovers the running process through the private endpoint file under the state
+directory; it does not launch a browser. `client.call(method, **params)` also
+supports `find_text`, `goto_text`, `move`, `find_headings`, `list_changes`, and
+`shutdown`. `status` lists available methods. Read/search commands use the live
+model; `list_changes` explicitly fetches persisted review metadata for checking.
+Edits return `pending` immediately and never imply confirmed saving.
+
+All API/stdin replacements compute minimal character changes before submitting
+one editor transaction. The example inserts only `duction`. A failed hash or
+ambiguous match refuses the edit; transport failure never automatically retries
+a mutation. These commands share the live harness's browser handler. Integrating
+that handler with the production MCP tool adapters remains part of `TASK.md`.
 
 ## Pull request checklist
 

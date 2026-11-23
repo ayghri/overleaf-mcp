@@ -181,3 +181,22 @@ def diff_to_ops(old: str, new: str) -> list[dict]:
             ops.append({"p": position, "i": new[new_start:new_end]})
         shift += (new_end - new_start) - (old_end - old_start)
     return ops
+
+
+def diff_to_editor_changes(old: str, new: str) -> list[dict]:
+    """Returns disjoint CodeMirror changes in original-text UTF-16 coordinates.
+
+    Unlike sequential ShareJS operations, every span refers to the same starting
+    document. Equal text is excluded so it never becomes a tracked suggestion.
+    """
+    return [
+        {
+            "from": py_index_to_utf16(old, old_start),
+            "to": py_index_to_utf16(old, old_end),
+            "insert": new[new_start:new_end],
+        }
+        for tag, old_start, old_end, new_start, new_end in SequenceMatcher(
+            a=old, b=new, autojunk=False
+        ).get_opcodes()
+        if tag != "equal"
+    ]

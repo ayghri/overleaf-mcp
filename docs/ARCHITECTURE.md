@@ -168,7 +168,7 @@ README's *Tools* tables are the authoritative list of every tool and signature.
 ### Context budget
 
 Tool metadata and responses are kept small so the agent has room for the
-manuscript. There are no global FastMCP instructions because some hosts repeat
+manuscript. There are no global MCP server instructions because some hosts repeat
 them in every tool description. The shared contract lives once in
 `workflow_help`, and each tool has a short local description. Responses are
 bounded by default: `read_file` serves 100-line **pages** or returns `next_char`

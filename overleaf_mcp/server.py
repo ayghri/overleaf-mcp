@@ -15,8 +15,8 @@ import sys
 import time
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp import Image
+from mcp.server.mcpserver import Image
+from mcp.server.mcpserver import MCPServer
 
 from . import __version__
 from .client import OverleafClient
@@ -25,9 +25,9 @@ from .registry import AgentConflict
 from .registry import read_live_agents
 from .session import AuthError
 
-# FastMCP's global instructions are repeated in every exported tool description
+# Global server instructions are repeated in every exported tool description
 # by some hosts. Keep the shared workflow in the single workflow_help tool instead.
-mcp = FastMCP("overleaf")
+mcp = MCPServer("overleaf")
 
 _client: OverleafClient | None = None
 _config: Config | None = None  # set by main() from CLI args; None -> env defaults
