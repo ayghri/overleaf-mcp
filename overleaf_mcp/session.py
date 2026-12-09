@@ -7,7 +7,6 @@ dashboard when needed.
 """
 
 import json
-import re
 import time
 from html.parser import HTMLParser
 
@@ -15,7 +14,6 @@ import httpx
 
 from .config import Config
 
-_CSRF_PATTERN = re.compile(r'name="ol-csrfToken"\s+content="([^"]+)"')
 _CSRF_TTL_SECONDS = 300
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
 
@@ -41,19 +39,6 @@ class _MetaParser(HTMLParser):
             self.values[name] = content
 
 
-def _parse_json_meta(page: str, name: str):
-    """Returns one JSON-valued meta tag, or the tag's natural empty value."""
-    parser = _MetaParser()
-    parser.feed(page)
-    raw = parser.values.get(name)
-    if raw is None:
-        return None
-    try:
-        return json.loads(raw)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"Invalid JSON in dashboard meta tag {name!r}") from error
-
-
 class OverleafSession:
     """A cookie-authenticated HTTP client for one Overleaf account."""
 
@@ -61,6 +46,7 @@ class OverleafSession:
         self.cfg = cfg
         self._csrf_token: str | None = None
         self._csrf_fetched_at = 0.0
+        self._user_id: str | None = None
 
         if not cfg.storage_state.exists():
             raise AuthError(
@@ -105,31 +91,43 @@ class OverleafSession:
 
     def dashboard_json(self, name: str):
         """Fetches a JSON-valued meta tag from the authenticated dashboard."""
-        response = self.get("/project")
-        response.raise_for_status()
-        return _parse_json_meta(response.text, name)
+        raw = self._dashboard_meta().get(name)
+        if raw is None:
+            return None
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise ValueError(f"Invalid JSON in dashboard meta tag {name!r}") from error
 
-    def csrf_token(self, force: bool = False) -> str:
+    def user_id(self) -> str | None:
+        """This account's Overleaf user id (cached after one dashboard fetch)."""
+        if self._user_id is None:
+            self._user_id = self._dashboard_meta().get("ol-user_id") or None
+        return self._user_id
+
+    def csrf_token(self) -> str:
         """Return a cached CSRF token, refetching it from the dashboard as needed.
 
         The dashboard carries the token and needs no project id, so this works
         even before a project has been selected.
         """
         fresh = time.time() - self._csrf_fetched_at < _CSRF_TTL_SECONDS
-        if not force and self._csrf_token and fresh:
-            return self._csrf_token
-
-        response = self.http.get("/project")
-        self._raise_if_unauthenticated(response)
-        response.raise_for_status()
-        match = _CSRF_PATTERN.search(response.text)
-        if not match:
-            raise AuthError(
-                "Could not find CSRF token; session likely expired."
-            )
-        self._csrf_token = match.group(1)
-        self._csrf_fetched_at = time.time()
+        if not (self._csrf_token and fresh):
+            self._dashboard_meta()
+        if not self._csrf_token:
+            raise AuthError("Could not find CSRF token; session likely expired.")
         return self._csrf_token
+
+    def _dashboard_meta(self) -> dict[str, str]:
+        """Fetch the dashboard's meta tags, refreshing the cached CSRF token too."""
+        response = self.get("/project")
+        response.raise_for_status()
+        parser = _MetaParser()
+        parser.feed(response.text)
+        if token := parser.values.get("ol-csrfToken"):
+            self._csrf_token = token
+            self._csrf_fetched_at = time.time()
+        return parser.values
 
     def _raise_if_unauthenticated(self, response: httpx.Response) -> None:
         redirected_to_login = (

@@ -22,7 +22,7 @@ classifiers = [
 
 [tool.poetry.dependencies]
 python = "^3.11"
-mcp = { version = ">=1.2.0", extras = ["cli"] }   # MCP server SDK (FastMCP)
+mcp = { version = ">=2.0,<3", extras = ["cli"] }   # MCPServer (formerly FastMCP) API
 httpx = ">=0.27"                                   # compile / logs / pdf / project list
 pymupdf = ">=1.24"                                 # render PDF pages to PNG
 python-dotenv = ">=1.0"                            # .env loading
@@ -35,8 +35,7 @@ playwright = { version = ">=1.40", optional = true }
 login = ["playwright"]
 
 [tool.poetry.group.dev.dependencies]
-pytest = ">=8.0"                                   # unit tests (see tests/)
-ruff = ">=0.6"                                     # linting and formatting
+ruff = ">=0.6"                                   # linting and formatting
 
 [tool.poetry.scripts]
 overleaf-mcp = "overleaf_mcp.server:main"
@@ -54,7 +53,3 @@ extend-select = ["E501", "I"]
 
 [tool.ruff.lint.isort]
 force-single-line = true
-
-[tool.pytest.ini_options]
-testpaths = ["tests"]
-addopts = "-q"

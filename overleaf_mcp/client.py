@@ -9,7 +9,6 @@ import atexit
 import contextlib
 import json
 import os
-import platform
 import random
 import re
 import time
@@ -20,17 +19,18 @@ from urllib.parse import quote
 
 import fitz  # PyMuPDF
 
-from . import __version__
 from .commands import parse_command_blocks
 from .config import Config
 from .editor import OverleafEditor
-from .github import build_issue
+from .editor import display_name
 from .registry import BOT_NAMES
 from .registry import AgentConflict
 from .registry import read_live_agents
 from .session import AuthError
 from .session import OverleafSession
-from .textops import utf16_index_to_py
+from .textops import clip
+from .textops import line_number
+from .textops import rowcol_to_offset
 
 # Page size (lines) for an unbounded read_file, to bound per-call context.
 _READ_PAGE_LINES = 100
@@ -59,23 +59,17 @@ class OverleafClient:
     """High-level operations on the currently selected Overleaf project."""
 
     def __init__(self, cfg: Config | None = None):
-        self.cfg = cfg or Config.from_env()
+        self.cfg = cfg or Config.load()
         self.session = OverleafSession(self.cfg)
         # One agent per running server. A given agent_id must be unique among live
         # instances, so actions can be attributed and %%bot tasks routed cleanly.
         self.agent_id = self._claim_agent_id(self.cfg.agent_id)
-        self._delivered: set[tuple[str, str]] = (
-            set()
-        )  # (doc, task) already handed out
-        self._active_project_file = (
-            self.cfg.state_dir / "agents" / f"{self.agent_id}.project"
-        )
+        self._delivered: set[tuple[str, str]] = set()  # (doc, task) already handed out
+        self._active_project_file = self.cfg.state_dir / "agents" / f"{self.agent_id}.project"
         self._project_id = self._load_active_project()
 
         self._last_compile: CompileResult | None = None
-        self._pdf_cache: tuple[str, bytes] | None = (
-            None  # (build_id, pdf bytes)
-        )
+        self._pdf_cache: tuple[str, bytes] | None = None  # (build_id, pdf bytes)
         self._editor: OverleafEditor | None = None
         # id -> {name, access_level}, filled by list_projects so current_project
         # stays local (no per-call HTTP, which also risks a 429).
@@ -136,6 +130,9 @@ class OverleafClient:
 
     def list_projects(self, detail: bool = False) -> list[dict]:
         """List joined projects and pending invitations."""
+        # Read invitations first: that dashboard fetch also refreshes the CSRF
+        # token, so the POST below needs no second dashboard round-trip.
+        invitations = self._pending_project_invites()
         response = self.session.post_json("/api/project", {})
         if response.status_code != 200:
             raise AuthError(
@@ -167,7 +164,7 @@ class OverleafClient:
                 }
 
         pending = []
-        for invitation in self._pending_project_invites():
+        for invitation in invitations:
             if invitation.project_id in joined_ids:
                 continue
             item = {
@@ -235,14 +232,7 @@ class OverleafClient:
             None,
         )
         if invitation is None:
-            joined = next(
-                (
-                    project
-                    for project in self.list_projects()
-                    if project["id"] == project_id and project["status"] == "joined"
-                ),
-                None,
-            )
+            joined = self._joined_project(project_id)
             if joined is not None:
                 return {**joined, "accepted": False, "already_joined": True}
             raise FileNotFoundError(
@@ -262,7 +252,16 @@ class OverleafClient:
                 f"accept project invitation failed: HTTP {response.status_code}"
             )
 
-        joined = next(
+        joined = self._joined_project(project_id)
+        if joined is None:
+            raise RuntimeError(
+                "Overleaf accepted the invitation but did not list the project as joined"
+            )
+        return {**joined, "accepted": True, "already_joined": False}
+
+    def _joined_project(self, project_id: str) -> dict | None:
+        """The list_projects entry for a joined project, or None."""
+        return next(
             (
                 project
                 for project in self.list_projects()
@@ -270,11 +269,6 @@ class OverleafClient:
             ),
             None,
         )
-        if joined is None:
-            raise RuntimeError(
-                "Overleaf accepted the invitation but did not list the project as joined"
-            )
-        return {**joined, "accepted": True, "already_joined": False}
 
     def current_project(self) -> dict:
         """Return the active project's id, plus name/access (from a cached lookup).
@@ -395,12 +389,6 @@ class OverleafClient:
         with contextlib.suppress(Exception):
             self.editor()
 
-    def edit_file(self, path: str, new_content: str) -> dict:
-        return self.editor().set_content(path, new_content)
-
-    def list_changes(self, path: str, full: bool = False) -> dict:
-        return self.editor().list_changes(path, full)
-
     def list_comments(
         self,
         path: str | None = None,
@@ -439,9 +427,8 @@ class OverleafClient:
         unresolved_count = 0
 
         for doc_path in paths:
-            _, lines, version, ranges = editor.doc_state(doc_path, with_ranges=True)
-            text = "\n".join(lines)
-            for comment_range in ranges.get("comments", []):
+            text, version, ranges = editor.ranges_state(doc_path)
+            for comment_range in ranges["comments"]:
                 op = comment_range.get("op", {})
                 # op.t is the canonical thread id; fall back to the range id.
                 comment_id = op.get("t") or comment_range.get("id")
@@ -451,24 +438,10 @@ class OverleafClient:
                 if resolved and not include_resolved:
                     continue
 
-                if author_query:
-                    authors = []
-                    for message in messages:
-                        user = message.get("user") or {}
-                        authors.append(
-                            " ".join(
-                                str(value)
-                                for value in (
-                                    user.get("first_name"),
-                                    user.get("last_name"),
-                                    user.get("email"),
-                                    message.get("user_id"),
-                                )
-                                if value
-                            ).casefold()
-                        )
-                    if not any(author_query in value for value in authors):
-                        continue
+                if author_query and not any(
+                    author_query in _author_key(message) for message in messages
+                ):
+                    continue
 
                 total_matches += 1
                 if not resolved:
@@ -476,24 +449,20 @@ class OverleafClient:
                 if len(comments) >= max_results:
                     continue
 
-                wire_position = op.get("p", 0)
-                position = utf16_index_to_py(text, wire_position)
+                position = op.get("p", 0)
                 anchor = op.get("c", "")
-                if not full and len(anchor) > 160:
-                    anchor = anchor[:160] + "…"
+                if not full:
+                    anchor = clip(anchor, 160)
 
                 message_entries = []
                 for message in messages:
-                    user = message.get("user") or {}
-                    name = " ".join(
-                        str(value)
-                        for value in (user.get("first_name"), user.get("last_name"))
-                        if value
-                    ) or None
                     content = message.get("content", "")
-                    if not full and len(content) > 500:
-                        content = content[:500] + "…"
-                    entry = {"author": name, "content": content}
+                    if not full:
+                        content = clip(content, 500)
+                    entry = {
+                        "author": display_name(message.get("user") or {}) or None,
+                        "content": content,
+                    }
                     if full:
                         entry.update(
                             id=message.get("id"),
@@ -505,7 +474,7 @@ class OverleafClient:
                 entry = {
                     "id": comment_id,
                     "doc": doc_path,
-                    "line": text.count("\n", 0, min(position, len(text))) + 1,
+                    "line": line_number(text, position),
                     "anchor": anchor,
                     "resolved": resolved,
                     "messages": message_entries,
@@ -513,7 +482,6 @@ class OverleafClient:
                 if full:
                     entry.update(
                         position=position,
-                        wire_position=wire_position,
                         document_version=version,
                         resolved_at=thread.get("resolved_at"),
                         resolved_by_user_id=thread.get("resolved_by_user_id"),
@@ -531,49 +499,6 @@ class OverleafClient:
             "comments": comments,
         }
 
-    def undo_change(
-        self, path: str, change_id: str, expect_chars: int | None = None
-    ) -> dict:
-        return self.editor().undo_change(path, change_id, expect_chars)
-
-    def revise_change(self, path: str, change_id: str, new_text: str) -> dict:
-        return self.editor().revise_change(path, change_id, new_text)
-
-    def focus(self, path: str, line: int = 1, column: int = 0) -> dict:
-        """Move the bot's live cursor to a file/line/column without returning content."""
-        return self.editor().focus(path, line, column)
-
-    def goto_text(
-        self, path: str, find: str, at: str = "after", nth: int = 1
-    ) -> dict:
-        return self.editor().goto_text(path, find, at, nth)
-
-    def select_to_text(
-        self,
-        find: str,
-        at: str = "before",
-        nth: int = 1,
-        allow_backward: bool = False,
-        max_chars: int | None = None,
-    ) -> dict:
-        return self.editor().select_to_text(
-            find, at, nth, allow_backward, max_chars
-        )
-
-    def insert_at_cursor(self, text: str) -> dict:
-        return self.editor().insert_at_cursor(text)
-
-    def delete_selection(self) -> dict:
-        return self.editor().delete_selection()
-
-    def delete_line_offset(self, first: int = 0, last: int = 0) -> dict:
-        return self.editor().delete_line_offset(first, last)
-
-    def replace_line_offset(
-        self, first: int = 0, last: int = 0, text: str = ""
-    ) -> dict:
-        return self.editor().replace_line_offset(first, last, text)
-
     # ---------- task commands (multi-agent inbox) ----------
 
     def whoami(self) -> dict:
@@ -583,30 +508,6 @@ class OverleafClient:
             "pid": os.getpid(),
             "project_id": self._project_id,
         }
-
-    def report_issue(
-        self,
-        title: str,
-        body: str,
-        kind: str = "bug",
-        labels: list[str] | None = None,
-    ) -> dict:
-        """Prepare a GitHub issue for the overleaf-mcp repo (does not submit it).
-
-        Needs no project or session — it only formats an issue and attaches
-        non-sensitive diagnostics.
-        """
-        if not title.strip() or not body.strip():
-            raise ValueError("report_issue needs a non-empty title and body")
-        return build_issue(
-            title.strip(),
-            body,
-            kind,
-            __version__,
-            platform.python_version(),
-            platform.platform(),
-            labels,
-        )
 
     def get_commands(self, status: str | None = None) -> dict:
         """Scan the project's documents for task blocks addressed to this bot.
@@ -620,11 +521,12 @@ class OverleafClient:
         for entry in editor.entries():
             if entry["type"] != "doc":
                 continue
-            cached = editor.live_doc(entry["path"])
-            lines = cached[0] if cached else editor.doc_state(entry["path"])[1]
-            for block in parse_command_blocks(lines, self.agent_id):
-                if status is None or block["status"] == status:
-                    commands.append({"doc": entry["path"], **block})
+            _, lines, version = editor.doc_state(entry["path"])
+            blocks = [b for b in parse_command_blocks(lines, self.agent_id)
+                      if status is None or b["status"] == status]
+            commands.extend({"doc": entry["path"], **block} for block in blocks)
+            if blocks:
+                editor.note_read(entry["path"], version)
         return {"agent_id": self.agent_id, "commands": commands}
 
     def wait_for_command(self, timeout_seconds: float = 30.0) -> dict:
@@ -673,7 +575,7 @@ class OverleafClient:
         task_contains: str | None,
     ) -> dict:
         editor = self.editor()
-        doc_id, lines, version, _ = editor.doc_state(doc)
+        _, lines, version = editor.doc_state(doc)
         target = next(
             (
                 b
@@ -694,17 +596,12 @@ class OverleafClient:
         line_index = target["status_line"] - 1
         line_text = lines[line_index]
         match = re.search(from_status, line_text, re.IGNORECASE)
-        pos = _line_char_offset(lines, line_index) + match.start()
-        # Minimal tracked edit: swap just the keyword so the change reads cleanly.
-        editor.apply_op(
-            doc_id,
-            [
-                {"p": pos, "d": line_text[match.start() : match.end()]},
-                {"p": pos, "i": to_status},
-            ],
-            version,
-        )
-        editor.update_position(doc_id, row=line_index)
+        pos = rowcol_to_offset(lines, line_index, match.start())
+        # Minimal tracked edit: swap just the keyword, based on the text just read.
+        edit = editor.replace_span(doc, pos, pos + match.end() - match.start(), to_status,
+                                   base_version=version)
+        if edit.get("conflict"):
+            return edit
         return {
             "doc": doc,
             "agent_id": self.agent_id,
@@ -747,30 +644,19 @@ class OverleafClient:
         which can be passed as start_char to continue without losing a partial line.
         Binary files return metadata only.
         """
-        editor = self.editor()
-        if not editor.is_doc(path):
-            match = next(
-                (e for e in editor.entries() if e["path"] == path), None
-            )
-            if match is None:
-                available = sorted(e["path"] for e in editor.entries())
-                raise FileNotFoundError(
-                    f"{path!r} not in project. Available: {available}"
-                )
-            return {"path": path, "binary": True, "size": match.get("size"),
-                    "hint": "binary file — use download_file to fetch its bytes"}
-        # Serve from the live subscription if it's tracking this doc; otherwise
-        # re-join to fetch (and subscribe to) the authoritative state. Reading does
-        # NOT move the bot's cursor — only goto_file and edits do — so background
-        # reads never yank the visible cursor around.
-        cached = editor.live_doc(path)
-        if cached is not None:
-            lines, version = cached
-        else:
-            _, lines, version, _ = editor.doc_state(path)
-        result = {"path": path, "binary": False, "version": version}
         if start_char is not None and (start_line is not None or end_line is not None):
             raise ValueError("start_char cannot be combined with start_line/end_line")
+        editor = self.editor()
+        entry = self._entry(editor, path)
+        if entry["type"] != "doc":
+            return {"path": path, "binary": True, "size": entry.get("size"),
+                    "hint": "binary file — use download_file to fetch its bytes"}
+        # Served from the live subscription (joining once if needed). Reading does
+        # NOT move the bot's cursor — only goto_file and edits do — so background
+        # reads never yank the visible cursor around.
+        _, lines, version = editor.doc_state(path)
+        editor.note_read(path, version)
+        result = {"path": path, "binary": False, "version": version}
         char_window = max_chars is not None or start_char is not None
         if char_window:
             full_text = "\n".join(lines)
@@ -810,12 +696,8 @@ class OverleafClient:
         Writes the file under the state dir's downloads/ and returns where it
         landed, so bytes never enter the model context. For text docs use read_file.
         """
-        editor = self.editor()
-        match = next((e for e in editor.entries() if e["path"] == path), None)
-        if match is None:
-            available = sorted(e["path"] for e in editor.entries())
-            raise FileNotFoundError(f"{path!r} not in project. Available: {available}")
-        if match.get("type") == "doc":
+        match = self._entry(self.editor(), path)
+        if match["type"] == "doc":
             raise ValueError(f"{path!r} is a text document; use read_file, not download_file.")
         response = self.session.get(
             f"/project/{self._require_project()}/file/{match['id']}"
@@ -837,6 +719,16 @@ class OverleafClient:
             "truncated": truncated,
             "content_type": response.headers.get("content-type"),
         }
+
+    @staticmethod
+    def _entry(editor: OverleafEditor, path: str) -> dict:
+        """The file-tree entry at `path`, or FileNotFoundError listing what exists."""
+        entries = editor.entries()
+        match = next((e for e in entries if e["path"] == path), None)
+        if match is None:
+            available = sorted(e["path"] for e in entries)
+            raise FileNotFoundError(f"{path!r} not in project. Available: {available}")
+        return match
 
     def search(
         self,
@@ -898,20 +790,22 @@ class OverleafClient:
         results: list[dict] = []
         truncated = False
         for doc in docs:
-            cached = editor.live_doc(doc)
-            lines = cached[0] if cached else editor.doc_state(doc)[1]
+            _, lines, version = editor.doc_state(doc)
+            hits_before = len(results)
             for index, line in enumerate(lines):
                 if not matcher(line):
                     continue
-                text = line if len(line) <= line_chars else line[:line_chars] + "…"
-                hit = {"doc": doc, "line": index + 1, "text": text}
+                hit = {"doc": doc, "line": index + 1, "text": clip(line, line_chars)}
                 if context > 0:
                     hit["before"] = lines[max(0, index - context) : index]
                     hit["after"] = lines[index + 1 : index + 1 + context]
+                hit["version"] = version
                 results.append(hit)
                 if len(results) >= max_results:
                     truncated = True
                     break
+            if len(results) > hits_before:
+                editor.note_read(doc, version)
             if truncated:
                 break
         return {
@@ -987,12 +881,9 @@ class OverleafClient:
 
     # ---------- logs ----------
 
-    def get_raw_log(self) -> str:
-        return self._fetch_output("output.log").decode("utf-8", "replace")
-
     def get_logs(self, kind: str = "errors") -> dict:
         """Parse the LaTeX log; kind is 'errors', 'all', or 'raw'."""
-        raw = self.get_raw_log()
+        raw = self._fetch_output("output.log").decode("utf-8", "replace")
         if kind == "raw":
             return {"raw": raw}
         errors, warnings = _parse_latex_log(raw)
@@ -1025,18 +916,16 @@ class OverleafClient:
             return pdf[page - 1].get_pixmap(dpi=dpi).tobytes("png")
 
 
-def _line_char_offset(lines: list[str], line_index: int) -> int:
-    """Character offset where 0-indexed line_index starts in "\n".join(lines)."""
-    return sum(len(lines[i]) for i in range(line_index)) + line_index
+def _author_key(message: dict) -> str:
+    """Casefolded name, email, and id of a comment's author, for filtering."""
+    user = message.get("user") or {}
+    parts = (display_name(user), user.get("email"), message.get("user_id"))
+    return " ".join(str(part) for part in parts if part).casefold()
 
 
-def _select_lines(
-    lines: list[str], start_line: int | None, end_line: int | None
-) -> dict:
-    """Return a whole-file or line-range slice with matching metadata."""
+def _select_lines(lines: list[str], start_line: int | None, end_line: int | None) -> dict:
+    """Return an inclusive 1-indexed line-range slice with matching metadata."""
     total = len(lines)
-    if start_line is None and end_line is None:
-        return {"total_lines": total, "content": "\n".join(lines)}
     first = max(1, start_line or 1)
     last = min(total, end_line or total)
     return {

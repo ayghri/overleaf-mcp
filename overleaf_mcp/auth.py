@@ -41,7 +41,7 @@ async def interactive_login(
     storage_state = Path(storage_state)
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(headless=False)
-        context = await browser.new_context()
+        context = await browser.new_context(no_viewport=True)  # page follows window resizes
         page = await context.new_page()
 
         await page.goto(f"{base_url}/login", wait_until="domcontentloaded")

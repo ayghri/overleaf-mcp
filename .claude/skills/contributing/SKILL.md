@@ -51,17 +51,17 @@ Measured medians on a warm connection — keep new code in the right tier:
   (any range), `search`, `get_commands`, `goto_text`, `goto_file`, `whoami`,
   `current_project` (metadata is cached from `list_projects`; do not re-fetch
   per call). A new read/inspect tool belongs here — serve it from
-  `editor.live_doc` / `editor.entries`, never a fresh `joinDoc` or HTTP call.
+  `editor.doc_state` (cache-served once joined) / `editor.entries`, never an HTTP call.
 - **Network round-trip (inherently >50ms, unavoidable):** the edit tools wait for
   an Overleaf `applyOtUpdate` ack; `list_projects` hits `/api/project` (and can
   429 if hammered — never call it in a hot path). These cannot be made 50ms; just
   don't make them *slower* and don't call them from a local-tier tool.
 - **Compile / render (seconds / 100s of ms):** `compile_project`, `get_logs`,
   `get_page_count`, `screenshot`. Out of scope for the budget.
-- **Known offender:** `list_changes` re-joins the doc every call
-  (`doc_state(with_ranges=True)`) because tracked-change *ranges* are not kept in
-  the live cache. Fixing it means maintaining ranges incrementally in the receive
-  thread — do that rather than adding more re-joins.
+- `list_changes`, `list_comments`, `undo_change` and `revise_change` fetch
+  tracked changes fresh from Overleaf (`ranges_state`, a joinDoc that leaves the
+  mirror alone). That is deliberate: Overleaf stays the source of truth for
+  ranges; don't replicate its range logic locally.
 
 ## Code style
 
@@ -72,28 +72,25 @@ Measured medians on a warm connection — keep new code in the right tier:
 - **Ruff is the linter**, line length 100 (`pyproject.toml`). `ruff check` must be
   clean before you commit.
 - **No dead code.** Remove it rather than commenting it out.
+- **Edits are minimal and never stale.** Every edit tool diffs at word level
+  (`diff_to_ops`) and goes through `editor._submit`, which refuses (sends
+  nothing) when someone else changed the replaced spans after the edit's base
+  version. Our own edit is applied to the mirror only on Overleaf's echo
+  (`otUpdateApplied` without an op); the `applyOtUpdate` ack only means received.
 - **Docs track behavior.** If you change a tool's behavior, update its docstring,
   the server `INSTRUCTIONS`, and the docs in the same change. A docstring that
   contradicts the code is a bug (we have shipped that mistake — don't).
 
-## Running the tests
+## Checking changes
 
 ```bash
 conda activate /misc/envs/overleaf     # mamba env with deps
-python -m pytest -q                     # unit suite (tests/, offline, no network)
-ruff check overleaf_mcp/ tests/         # lint
+ruff check overleaf_mcp/                # lint
 ```
 
-- The suite is **pure/offline** — it stubs the editor and exercises the ops layer
-  (`tests/test_editor_ops.py`), the task-block parser (`tests/test_commands.py`),
-  and search/slicing (`tests/test_search_and_slicing.py`). No Overleaf session
-  needed; it is the reference for how these units behave.
-- **When you touch the ops/cursor/diff code, add a case to `test_editor_ops.py`**
-  (there is a seeded `_diff_to_ops` round-trip fuzz — extend it or add targeted
-  cases). New tool logic that is pure should get a test here too.
-- Live/integration checks against a real project (e.g. MIMIK) are done by hand
-  through the MCP tools; they are not part of the unit suite because they need a
-  session and mutate a document (as reviewable suggestions).
+- There is no automated test suite. Verify behavior by hand through the MCP
+  tools against a disposable project (`MCPTest`); edits land as reviewable
+  suggestions, so withdraw them afterwards.
 
 ## Where things live
 
@@ -102,12 +99,13 @@ overleaf_mcp/
   config.py    XDG config/state dirs, global + per-agent TOML, agent-id resolution
   auth.py      One-time headed login -> .auth/storage_state.json
   session.py   Cookie-backed httpx session + CSRF + auth-expiry detection
-  editor.py    Socket.IO 0.9 client: live subscription, OT-anchored cursor,
-               tracked edits, and the pure helpers unit-tested in tests/
+  socketio.py  Legacy Socket.IO 0.9 transport (handshake, frames, acks)
+  editor.py    Live subscription, OT-anchored cursor, tracked edits
+  livedoc.py   One doc's mirror: text, Overleaf version, recent-op log
+  textops.py   Pure text/offset/OT/diff helpers
   commands.py  Parse %%bot / %%todo task blocks
-  client.py    Projects, files, search, compile/logs/screenshot, editing + inbox
-  server.py    FastMCP server (stdio): the @mcp.tool()s + INSTRUCTIONS
-tests/         Offline unit suite
+  client.py    Projects, files, search, compile/logs/screenshot, inbox
+  server.py    MCPServer (stdio): the @mcp.tool()s
 ```
 
 `docs/ARCHITECTURE.md` is the design/internals reference; the **README's *Tools*
@@ -119,11 +117,12 @@ re-enumerate every tool in two places).
 1. Add the backing method to `client.py` (or `editor.py` for realtime ops),
    serving from the live cache if it is a read (keep it in the local latency tier).
 2. Add the `@mcp.tool()` wrapper in `server.py` with a clear docstring (agents
-   read these). Keep it a thin pass-through to the client method.
-3. If any pure logic is involved, add a unit test.
-4. Document it in the README *Tools* table (authoritative) and, if it changes a
+   read these). Keep it a thin pass-through to the client or editor method
+   (`client().editor().<method>` for realtime ops; don't add client wrappers
+   that only forward).
+3. Document it in the README *Tools* table (authoritative) and, if it changes a
    category, the one-line ARCHITECTURE summary.
-5. `ruff check` + `pytest` clean.
+4. `ruff check` clean.
 
 ## Commits
 

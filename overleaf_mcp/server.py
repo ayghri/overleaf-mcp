@@ -15,19 +15,20 @@ import sys
 import time
 from pathlib import Path
 
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp import Image
+from mcp.server.mcpserver import Image
+from mcp.server.mcpserver import MCPServer
 
 from . import __version__
 from .client import OverleafClient
 from .config import Config
+from .github import build_issue
 from .registry import AgentConflict
 from .registry import read_live_agents
 from .session import AuthError
 
-# FastMCP's global instructions are repeated in every exported tool description
+# Global server instructions are repeated in every exported tool description
 # by some hosts. Keep the shared workflow in the single workflow_help tool instead.
-mcp = FastMCP("overleaf")
+mcp = MCPServer("overleaf")
 
 _client: OverleafClient | None = None
 _config: Config | None = None  # set by main() from CLI args; None -> env defaults
@@ -143,10 +144,10 @@ def download_file(path: str, max_bytes: int = 10_485_760) -> dict:
 
 @mcp.tool()
 def list_changes(path: str, full: bool = False) -> dict:
-    """List pending tracked-change suggestions on a doc (id, type, line, author name,
-    length, text preview) — including other collaborators' suggestions. full=True
-    adds complete text + position/author_id/ts. Use an id with undo/revise_change."""
-    return client().list_changes(path, full)
+    """List pending tracked-change suggestions on a doc (id, type, line, author, mine,
+    length, text preview), fetched fresh. full=True adds complete text + position/
+    author_id/ts. Use one of your own ids with undo/revise_change."""
+    return client().editor().list_changes(path, full)
 
 
 @mcp.tool()
@@ -170,14 +171,14 @@ def list_comments(
 @mcp.tool()
 def goto_file(path: str, line: int = 1, column: int = 0) -> dict:
     """Move the cursor to a file/line/column (prefer goto_text). Reads don't move it."""
-    return client().focus(path, line, column)
+    return client().editor().focus(path, line, column)
 
 
 @mcp.tool()
 def goto_text(path: str, find: str, at: str = "after", nth: int = 1) -> dict:
     """Move the cursor before/after a piece of text (content-anchored, line-shift
     safe). at='after'|'before'; nth picks the occurrence."""
-    return client().goto_text(path, find, at, nth)
+    return client().editor().goto_text(path, find, at, nth)
 
 
 @mcp.tool()
@@ -190,56 +191,58 @@ def select_to_text(
 ) -> dict:
     """Extend the selection from the cursor to `find`, searching FORWARD (won't jump
     to an earlier match). Returns start/end/direction; allow_backward/max_chars guard."""
-    return client().select_to_text(find, at, nth, allow_backward, max_chars)
+    return client().editor().select_to_text(find, at, nth, allow_backward, max_chars)
 
 
 @mcp.tool()
-def insert_at_cursor(text: str) -> dict:
-    """Paste text at the cursor (replacing any selection). Set the cursor first with
-    goto_text. Submitted as a tracked-change suggestion."""
-    return client().insert_at_cursor(text)
+def insert_at_cursor(text: str, base_version: int | None = None) -> dict:
+    """Insert text at the cursor; over a selection, replace it — only words that
+    differ become suggestions. Set the cursor first with goto_text."""
+    return client().editor().insert_at_cursor(text, base_version)
 
 
 @mcp.tool()
-def delete_selection() -> dict:
+def delete_selection(base_version: int | None = None) -> dict:
     """Delete the selected span (goto_text + select_to_text). Tracked suggestion;
     the safe way to clear a region — never delete by line number."""
-    return client().delete_selection()
+    return client().editor().delete_selection(base_version)
 
 
 @mcp.tool()
-def delete_line_offset(first: int = 0, last: int = 0) -> dict:
+def delete_line_offset(first: int = 0, last: int = 0, base_version: int | None = None) -> dict:
     """Delete whole lines relative to the cursor's line (offsets, not line numbers),
     keeping neighbours intact. Defaults to the cursor's line. Tracked suggestion."""
-    return client().delete_line_offset(first, last)
+    return client().editor().delete_line_offset(first, last, base_version)
 
 
 @mcp.tool()
-def replace_line_offset(first: int = 0, last: int = 0, text: str = "") -> dict:
+def replace_line_offset(
+    first: int = 0, last: int = 0, text: str = "", base_version: int | None = None
+) -> dict:
     """Replace whole lines relative to the cursor's line with text, preserving line
-    structure. Tracked suggestion."""
-    return client().replace_line_offset(first, last, text)
+    structure; only words that differ become suggestions."""
+    return client().editor().replace_line_offset(first, last, text, base_version)
 
 
 @mcp.tool()
-def edit_file(path: str, new_content: str) -> dict:
-    """Rewrite a document's ENTIRE content as a minimal diff (tracked suggestions).
+def edit_file(path: str, new_content: str, base_version: int | None = None) -> dict:
+    """Rewrite a document's ENTIRE content; only changed words become suggestions.
     For partial edits use the cursor tools instead."""
-    return client().edit_file(path, new_content)
+    return client().editor().set_content(path, new_content, base_version)
 
 
 @mcp.tool()
 def undo_change(path: str, change_id: str, expect_chars: int | None = None) -> dict:
     """Withdraw one of your own pending suggestions (id from list_changes). Pass
     expect_chars (its length) to refuse if the range grew by merging."""
-    return client().undo_change(path, change_id, expect_chars)
+    return client().editor().undo_change(path, change_id, expect_chars)
 
 
 @mcp.tool()
 def revise_change(path: str, change_id: str, new_text: str) -> dict:
-    """Rewrite one of your own insertion suggestions in place. Returns the NEW live
-    change_id (input echoed as previous_change_id); use it for further edits."""
-    return client().revise_change(path, change_id, new_text)
+    """Rewrite one of your own insertion suggestions in place, as a word diff.
+    Returns the live change_id (input echoed as previous_change_id)."""
+    return client().editor().revise_change(path, change_id, new_text)
 
 
 # ---------- task inbox (multi-agent) ----------
@@ -348,6 +351,10 @@ def workflow_help() -> dict:
         "rules": [
             "Every source edit is a tracked suggestion pending owner acceptance.",
             "Find text with search, read only the needed range, and anchor edits with goto_text.",
+            "Edits send only the words that differ.",
+            ("Edits are checked against the version your text is based on (base_version, "
+             "default: your last read_file/search of that doc). If someone changed the "
+             "replaced text since, nothing is sent and conflict is returned: re-read, retry."),
             "Use list_changes with undo_change or revise_change to manage suggestions.",
             "Reviewers cannot create files; call create_file to get the owner-action request.",
             "For assigned task blocks: wait_for_command, claim_command, edit, complete_command.",
@@ -361,7 +368,6 @@ def workflow_help() -> dict:
 def server_info() -> dict:
     """Version, build, runtime, and tool set of THIS running server — so you can
     confirm what is loaded without restarting to guess."""
-    commit = None
     try:
         commit = subprocess.run(
             ["git", "-C", str(Path(__file__).parent), "rev-parse", "--short", "HEAD"],
@@ -397,7 +403,12 @@ def report_issue(
     """Prepare (not submit) a GitHub issue for ayghri/overleaf-mcp with non-sensitive
     diagnostics. Returns a gh_command + url; confirm with the user before filing.
     kind: bug | feature | question."""
-    return client().report_issue(title, body, kind, labels)
+    if not title.strip() or not body.strip():
+        raise ValueError("report_issue needs a non-empty title and body")
+    return build_issue(
+        title.strip(), body, kind, __version__,
+        platform.python_version(), platform.platform(), labels,
+    )
 
 
 def _print_agents() -> None:
