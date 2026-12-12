@@ -32,7 +32,9 @@ poetry run pytest
 git diff --check
 ```
 
-The unit suite is offline and does not require an Overleaf session.
+The unit suite is offline and does not require an Overleaf session. Verify
+live protocol changes against a disposable project as described in "Testing
+live Overleaf behavior" below.
 
 ## Python style
 
@@ -81,7 +83,7 @@ def utf16_index_to_py(text: str, offset: int) -> int:
 Read `docs/ARCHITECTURE.md` before changing the transport or editor. In
 particular, preserve these invariants:
 
-1. Every source mutation is a tracked suggestion. `apply_op` always attaches a
+1. Every source mutation is a tracked suggestion. `_submit` always attaches a
    `meta.tc` identifier and never falls back to a direct edit.
 2. Reviewer accounts cannot create project files. `create_file` only returns an
    owner-action request that the agent relays to the user.
@@ -94,7 +96,7 @@ particular, preserve these invariants:
 5. Context is a resource. Tool descriptions must stay short, reads and searches
    must be bounded, and binary data should be returned as local artifact paths.
 6. Shared workflow guidance belongs in `workflow_help`. Do not add global
-   FastMCP instructions because some MCP hosts repeat them for every tool.
+   MCP server instructions because some MCP hosts repeat them for every tool.
 
 ## Adding or changing an MCP tool
 
@@ -127,11 +129,11 @@ cover compound insert/delete operations and invalid UTF-16 boundaries.
 
 ## Pull request checklist
 
-- [ ] The full unit suite passes.
+- [ ] The full offline unit suite (`pytest`) passes.
 - [ ] Ruff lint checks pass.
 - [ ] `git diff --check` reports no whitespace errors.
 - [ ] New public behavior is documented.
-- [ ] New or changed behavior has regression tests.
+- [ ] New or changed behavior has regression tests (and live protocol changes were checked against `MCPTest`).
 - [ ] Reviewer safety and tracked-suggestion semantics are preserved.
 - [ ] Tool metadata and default responses remain compact.
 - [ ] Any live MCPTest suggestions were withdrawn.

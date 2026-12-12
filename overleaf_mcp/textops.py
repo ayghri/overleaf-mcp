@@ -3,8 +3,7 @@
 Side-effect-free primitives shared across the codebase for working with document
 text and ShareJS ops: applying and OT-transforming ops, converting between
 character offsets and (row, column), locating text, and turning a rewrite into a
-minimal op. They are gathered here — rather than living inside the editor —
-because the cursor, the edit operations, and diffing all reuse them.
+minimal word-level op.
 
 Coordinate convention: local offsets are 0-indexed Python code-point indices.
 ShareJS uses JavaScript UTF-16 code-unit offsets, so operations are converted at
@@ -12,17 +11,29 @@ the transport boundary by ``ops_to_utf16`` and ``ops_from_utf16``.
 """
 
 import re
+from collections.abc import Sequence
 from difflib import SequenceMatcher
+
+_TOKEN = re.compile(r"\w+|\s+|[^\w\s]")
+
+
+def is_bmp(text: str) -> bool:
+    """Returns True if every character in ``text`` fits in one UTF-16 code unit."""
+    return not text or text.isascii() or max(text) <= "\uffff"
 
 
 def utf16_length(text: str) -> int:
-    """Number of JavaScript UTF-16 code units in ``text``."""
+    """Returns the number of JavaScript UTF-16 code units in ``text``."""
+    if is_bmp(text):
+        return len(text)
     return len(text.encode("utf-16-le")) // 2
 
 
 def py_index_to_utf16(text: str, index: int) -> int:
-    """Convert a Python code-point boundary to a ShareJS UTF-16 offset."""
+    """Converts a Python code-point boundary to a ShareJS UTF-16 offset."""
     index = max(0, min(index, len(text)))
+    if is_bmp(text):
+        return index
     return utf16_length(text[:index])
 
 
@@ -37,9 +48,17 @@ def utf16_index_to_py(text: str, offset: int) -> int:
         The corresponding Python code-point index.
 
     Raises:
-        ValueError: If the offset exceeds the text or splits a surrogate pair.
+        ValueError: If ``offset`` is negative, exceeds ``text``, or splits a
+            surrogate pair.
     """
-    offset = max(0, offset)
+    if offset < 0:
+        raise ValueError(f"UTF-16 offset {offset} must be non-negative")
+    if is_bmp(text):
+        if offset > len(text):
+            raise ValueError(
+                f"UTF-16 offset {offset} exceeds document length {len(text)}"
+            )
+        return offset
     encoded = text.encode("utf-16-le")
     boundary = offset * 2
     if boundary > len(encoded):
@@ -49,7 +68,71 @@ def utf16_index_to_py(text: str, offset: int) -> int:
     try:
         return len(encoded[:boundary].decode("utf-16-le"))
     except UnicodeDecodeError as error:
-        raise ValueError(f"UTF-16 offset {offset} splits a surrogate pair") from error
+        raise ValueError(
+            f"UTF-16 offset {offset} splits a surrogate pair"
+        ) from error
+
+
+def utf16_offsets_to_py(text: str, offsets: Sequence[int]) -> list[int]:
+    """Batch-converts UTF-16 code-unit offsets against a single ``text``.
+
+    Uses an O(1)-per-offset fast path for BMP-only text and a single O(len(text))
+    pass when astral characters are present, avoiding repeated full-document
+    UTF-16 encoding.
+
+    Args:
+        text: Unicode document text.
+        offsets: Sequence of zero-based UTF-16 code-unit offsets.
+
+    Returns:
+        Python code-point indices corresponding to each offset.
+
+    Raises:
+        ValueError: If any offset is negative, out of bounds, or mid-surrogate.
+    """
+    if not offsets:
+        return []
+    if is_bmp(text):
+        length = len(text)
+        result: list[int] = []
+        for offset in offsets:
+            if offset < 0:
+                raise ValueError(f"UTF-16 offset {offset} must be non-negative")
+            if offset > length:
+                raise ValueError(
+                    f"UTF-16 offset {offset} exceeds document length {length}"
+                )
+            result.append(offset)
+        return result
+
+    mapping: dict[int, int] = {}
+    utf16_pos = 0
+    for py_index, char in enumerate(text):
+        mapping[utf16_pos] = py_index
+        utf16_pos += 2 if ord(char) > 0xFFFF else 1
+    mapping[utf16_pos] = len(text)
+
+    result = []
+    for offset in offsets:
+        if offset < 0:
+            raise ValueError(f"UTF-16 offset {offset} must be non-negative")
+        if offset > utf16_pos:
+            raise ValueError(
+                f"UTF-16 offset {offset} exceeds document length {utf16_pos}"
+            )
+        py_index = mapping.get(offset)
+        if py_index is None:
+            raise ValueError(f"UTF-16 offset {offset} splits a surrogate pair")
+        result.append(py_index)
+    return result
+
+
+def _ops_all_bmp(ops: Sequence[dict]) -> bool:
+    """Returns True if every insert/delete payload in ``ops`` is BMP-only."""
+    return all(
+        is_bmp(op.get("i", "")) and is_bmp(op.get("d", ""))
+        for op in ops
+    )
 
 
 def ops_to_utf16(text: str, ops: list[dict]) -> list[dict]:
@@ -62,7 +145,21 @@ def ops_to_utf16(text: str, ops: list[dict]) -> list[dict]:
     Returns:
         Copies of the operations with UTF-16 positions.
     """
-    converted: list[dict] = []
+    if is_bmp(text) and _ops_all_bmp(ops):
+        converted: list[dict] = []
+        length = len(text)
+        for op in ops:
+            wire = dict(op)
+            position = max(0, min(int(op.get("p", 0)), length))
+            wire["p"] = position
+            converted.append(wire)
+            if "i" in op:
+                length += len(op["i"])
+            elif "d" in op:
+                length -= min(len(op["d"]), max(0, length - position))
+        return converted
+
+    converted = []
     current = text
     for op in ops:
         local = dict(op)
@@ -86,7 +183,27 @@ def ops_from_utf16(text: str, ops: list[dict]) -> list[dict]:
     Raises:
         ValueError: If an operation position is not a valid UTF-16 boundary.
     """
-    converted: list[dict] = []
+    if is_bmp(text) and _ops_all_bmp(ops):
+        converted: list[dict] = []
+        length = len(text)
+        for op in ops:
+            raw_pos = int(op.get("p", 0))
+            if raw_pos < 0:
+                raise ValueError(f"UTF-16 offset {raw_pos} must be non-negative")
+            if raw_pos > length:
+                raise ValueError(
+                    f"UTF-16 offset {raw_pos} exceeds document length {length}"
+                )
+            local = dict(op)
+            local["p"] = raw_pos
+            converted.append(local)
+            if "i" in op:
+                length += len(op["i"])
+            elif "d" in op:
+                length -= min(len(op["d"]), max(0, length - raw_pos))
+        return converted
+
+    converted = []
     current = text
     for op in ops:
         local = dict(op)
@@ -96,19 +213,42 @@ def ops_from_utf16(text: str, ops: list[dict]) -> list[dict]:
     return converted
 
 
-def apply_text_ops(text: str, ops: list[dict]) -> str:
-    """Apply ShareJS insert/delete ops to a string, left to right."""
+def apply_text_ops(text: str, ops: list[dict], *, strict: bool = False) -> str:
+    """Applies ShareJS insert/delete ops to ``text``, left to right.
+
+    Args:
+        text: Initial document text.
+        ops: ShareJS operation components with Python code-point positions.
+        strict: If True, validates each position and deleted substring against
+            the evolving document before applying it.
+
+    Returns:
+        Document text after applying all operations.
+
+    Raises:
+        ValueError: When ``strict=True`` and a position is out of bounds or a
+            delete does not match the evolving document text.
+    """
     for op in ops:
         position = op["p"]
+        if strict and (not isinstance(position, int) or position < 0):
+            raise ValueError(f"invalid operation position: {position!r}")
         if "i" in op:
+            if strict and position > len(text):
+                raise ValueError(
+                    f"insert position {position} exceeds document length {len(text)}"
+                )
             text = text[:position] + op["i"] + text[position:]
         elif "d" in op:
-            text = text[:position] + text[position + len(op["d"]):]
+            deleted = op["d"]
+            if strict and text[position : position + len(deleted)] != deleted:
+                raise ValueError("delete does not match the document text")
+            text = text[:position] + text[position + len(deleted) :]
     return text
 
 
 def offset_to_rowcol(lines: list[str], offset: int) -> tuple[int, int]:
-    """Convert a character offset into (row, column), both 0-indexed."""
+    """Converts a character offset into 0-indexed ``(row, column)``."""
     remaining = max(0, offset)
     for row, line in enumerate(lines):
         if remaining <= len(line):
@@ -119,22 +259,24 @@ def offset_to_rowcol(lines: list[str], offset: int) -> tuple[int, int]:
 
 
 def rowcol_to_offset(lines: list[str], row: int, column: int) -> int:
-    """Character offset where 0-indexed (row, column) sits in "\\n".join(lines)."""
-    return sum(len(lines[i]) + 1 for i in range(min(row, len(lines)))) + column
+    """Returns the character offset where 0-indexed ``(row, column)`` sits."""
+    clamped_row = max(0, min(row, len(lines)))
+    clamped_col = max(0, column)
+    return sum(len(lines[i]) + 1 for i in range(clamped_row)) + clamped_col
 
 
 def line_number(text: str, offset: int) -> int:
-    """1-based line containing a character offset (clamped to the text)."""
+    """Returns the 1-based line containing a character offset (clamped)."""
     return text.count("\n", 0, max(0, min(offset, len(text)))) + 1
 
 
 def clip(text: str, limit: int) -> str:
-    """`text` cut to `limit` characters, with an ellipsis when shortened."""
+    """Returns ``text`` cut to ``limit`` characters, with an ellipsis if clipped."""
     return text if len(text) <= limit else text[:limit] + "…"
 
 
 def find_nth_from(text: str, find: str, nth: int, start: int) -> int:
-    """Index of the nth (1-based) occurrence of `find` at or after `start`, or -1."""
+    """Returns the index of the 1-based ``nth`` match of ``find`` at/after ``start``."""
     index = max(0, start) - 1
     for _ in range(max(1, nth)):
         index = text.find(find, index + 1)
@@ -144,70 +286,75 @@ def find_nth_from(text: str, find: str, nth: int, start: int) -> int:
 
 
 def clamp_span(a: int, b: int, length: int) -> tuple[int, int]:
-    """Order (a, b) and clamp both into [0, length]."""
+    """Orders ``(a, b)`` and clamps both endpoints into ``[0, length]``."""
     lo, hi = sorted((a, b))
     return max(0, min(lo, length)), max(0, min(hi, length))
 
 
 def transform_offset(offset: int, ops: list[dict]) -> int:
-    """Shift a position so it stays anchored as `ops` are applied (OT transform)."""
+    """Shifts ``offset`` so it stays anchored as ``ops`` are applied."""
     for op in ops:
-        p = op.get("p", 0)
+        position = op.get("p", 0)
         if "i" in op:
-            if p <= offset:
+            if position <= offset:
                 offset += len(op["i"])
         elif "d" in op:
             deleted = len(op["d"])
-            if offset >= p + deleted:
+            if offset >= position + deleted:
                 offset -= deleted
-            elif offset > p:
-                offset = p
+            elif offset > position:
+                offset = position
     return offset
 
 
-_TOKEN = re.compile(r"\w+|\s+|[^\w\s]")
-
-
 def _tokens(text: str) -> list[str]:
-    """Words, whitespace runs and single symbols; joined they rebuild `text`."""
+    """Splits ``text`` into words, whitespace runs, and single symbols."""
     return _TOKEN.findall(text)
 
 
 def diff_to_ops(old: str, new: str) -> list[dict]:
-    """Turn a word-level diff into a compound ShareJS op.
+    """Turns a word-level diff into a compound ShareJS operation.
 
-    Diffing whole words (rather than characters) keeps each tracked suggestion
-    readable: changing one word marks that word, never scattered letters or the
-    surrounding paragraph. Each op's position is a code-point offset into the
-    document as it stands when that op applies (ShareJS applies the array
-    left-to-right), tracked via a running shift.
+    Diffing whole words keeps each tracked suggestion readable: changing one
+    word marks that word rather than scattered letters or the whole paragraph.
+    Each op's position is a code-point offset into the evolving document as
+    ShareJS applies the array left-to-right.
+
+    Args:
+        old: Current document text.
+        new: Desired document text.
+
+    Returns:
+        Compound list of ShareJS insert/delete ops transforming ``old`` to ``new``.
     """
     if old == new:
         return []
-    a, b = _tokens(old), _tokens(new)
-    head = 0  # skip the shared prefix/suffix so SequenceMatcher sees only the edit
-    while head < min(len(a), len(b)) and a[head] == b[head]:
+    old_tokens, new_tokens = _tokens(old), _tokens(new)
+    min_len = min(len(old_tokens), len(new_tokens))
+    # Skip shared prefix/suffix so SequenceMatcher only inspects the changed span.
+    head = 0
+    while head < min_len and old_tokens[head] == new_tokens[head]:
         head += 1
     tail = 0
-    while tail < min(len(a), len(b)) - head and a[-1 - tail] == b[-1 - tail]:
+    while tail < min_len - head and old_tokens[-1 - tail] == new_tokens[-1 - tail]:
         tail += 1
-    a_mid, b_mid = a[head:len(a) - tail], b[head:len(b) - tail]
-    a_at = [0]  # char offset of each token boundary
-    for token in a_mid:
-        a_at.append(a_at[-1] + len(token))
-    b_at = [0]
-    for token in b_mid:
-        b_at.append(b_at[-1] + len(token))
-    base = sum(len(token) for token in a[:head])
+
+    old_mid = old_tokens[head : len(old_tokens) - tail]
+    new_mid = new_tokens[head : len(new_tokens) - tail]
+    old_offsets = [0]
+    for token in old_mid:
+        old_offsets.append(old_offsets[-1] + len(token))
+    base = sum(len(token) for token in old_tokens[:head])
 
     ops: list[dict] = []
     shift = 0
-    matcher = SequenceMatcher(a=a_mid, b=b_mid, autojunk=False)
+    matcher = SequenceMatcher(a=old_mid, b=new_mid, autojunk=False)
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == "equal":
             continue
-        position = base + a_at[i1] + shift
-        removed, added = "".join(a_mid[i1:i2]), "".join(b_mid[j1:j2])
+        position = base + old_offsets[i1] + shift
+        removed = "".join(old_mid[i1:i2])
+        added = "".join(new_mid[j1:j2])
         if removed:
             ops.append({"p": position, "d": removed})
         if added:
@@ -217,119 +364,188 @@ def diff_to_ops(old: str, new: str) -> list[dict]:
 
 
 def transform_position(position: int, other: dict, insert_after: bool) -> int:
-    """ShareJS text: where `position` lands after the component `other`."""
-    p = other["p"]
+    """Computes where ``position`` lands after the single component ``other``."""
+    other_pos = other["p"]
     if "i" in other:
-        if p < position or (p == position and insert_after):
+        if other_pos < position or (other_pos == position and insert_after):
             return position + len(other["i"])
         return position
     if "d" in other:
-        if position <= p:
+        if position <= other_pos:
             return position
-        if position <= p + len(other["d"]):
-            return p
+        if position <= other_pos + len(other["d"]):
+            return other_pos
         return position - len(other["d"])
-    return position  # comment components do not move text
+    return position  # Comment components do not shift text.
 
 
-def _append(dest: list[dict], c: dict) -> None:
-    """ShareJS text `append`: drop empty components, fuse adjacent ones."""
-    if c.get("i") == "" or c.get("d") == "":
+def _append(dest: list[dict], component: dict) -> None:
+    """ShareJS text ``append``: drops empty components and fuses adjacent ones."""
+    if component.get("i") == "" or component.get("d") == "":
         return
     if dest:
         last = dest[-1]
-        if "i" in last and "i" in c and last["p"] <= c["p"] <= last["p"] + len(last["i"]):
-            offset = c["p"] - last["p"]
-            dest[-1] = {"i": last["i"][:offset] + c["i"] + last["i"][offset:], "p": last["p"]}
+        if (
+            "i" in last
+            and "i" in component
+            and last["p"] <= component["p"] <= last["p"] + len(last["i"])
+        ):
+            offset = component["p"] - last["p"]
+            dest[-1] = {
+                "i": last["i"][:offset] + component["i"] + last["i"][offset:],
+                "p": last["p"],
+            }
             return
-        if "d" in last and "d" in c and c["p"] <= last["p"] <= c["p"] + len(c["d"]):
-            offset = last["p"] - c["p"]
-            dest[-1] = {"d": c["d"][:offset] + last["d"] + c["d"][offset:], "p": c["p"]}
+        if (
+            "d" in last
+            and "d" in component
+            and component["p"] <= last["p"] <= component["p"] + len(component["d"])
+        ):
+            offset = last["p"] - component["p"]
+            dest[-1] = {
+                "d": (
+                    component["d"][:offset]
+                    + last["d"]
+                    + component["d"][offset:]
+                ),
+                "p": component["p"],
+            }
             return
-    dest.append(c)
+    dest.append(component)
 
 
-def _transform_component(dest: list[dict], c: dict, other: dict, side: str) -> None:
-    """Append `c` transformed past the concurrent component `other`.
+def _transform_component(
+    dest: list[dict], component: dict, other: dict, side: str
+) -> None:
+    """Appends ``component`` transformed past the concurrent component ``other``.
 
-    A line-for-line port of ShareJS text ``transformComponent`` as Overleaf runs
-    it, so our in-flight edit transforms exactly as the server transforms it
-    (component shapes included, which decide tracked-change ids).
+    Ports ShareJS text ``transformComponent`` as Overleaf runs it, so in-flight
+    edits transform identically to the server (including component shapes).
     """
-    if "i" in c:
-        _append(dest, {"i": c["i"], "p": transform_position(c["p"], other, side == "right")})
-    elif "d" in c:
+    if "i" in component:
+        _append(
+            dest,
+            {
+                "i": component["i"],
+                "p": transform_position(component["p"], other, side == "right"),
+            },
+        )
+    elif "d" in component:
         if "i" in other:
-            text, p = c["d"], c["p"]
-            if p < other["p"]:
-                _append(dest, {"d": text[: other["p"] - p], "p": p})
-                text = text[other["p"] - p:]
+            text, pos = component["d"], component["p"]
+            if pos < other["p"]:
+                _append(dest, {"d": text[: other["p"] - pos], "p": pos})
+                text = text[other["p"] - pos :]
             if text:
-                _append(dest, {"d": text, "p": p + len(other["i"])})
+                _append(dest, {"d": text, "p": pos + len(other["i"])})
         elif "d" in other:
-            c_end, o_end = c["p"] + len(c["d"]), other["p"] + len(other["d"])
-            if c["p"] >= o_end:
-                _append(dest, {"d": c["d"], "p": c["p"] - len(other["d"])})
+            c_end = component["p"] + len(component["d"])
+            o_end = other["p"] + len(other["d"])
+            if component["p"] >= o_end:
+                _append(
+                    dest,
+                    {"d": component["d"], "p": component["p"] - len(other["d"])},
+                )
             elif c_end <= other["p"]:
-                _append(dest, c)
-            else:  # overlapping deletes: drop what the other already removed
-                kept = c["d"][: other["p"] - c["p"]] if c["p"] < other["p"] else ""
+                _append(dest, component)
+            else:
+                kept = (
+                    component["d"][: other["p"] - component["p"]]
+                    if component["p"] < other["p"]
+                    else ""
+                )
                 if c_end > o_end:
-                    kept += c["d"][o_end - c["p"]:]
+                    kept += component["d"][o_end - component["p"] :]
                 if kept:
-                    _append(dest, {"d": kept, "p": transform_position(c["p"], other, False)})
+                    _append(
+                        dest,
+                        {
+                            "d": kept,
+                            "p": transform_position(component["p"], other, False),
+                        },
+                    )
         else:
-            _append(dest, c)
-    elif "c" in c:
+            _append(dest, component)
+    elif "c" in component:
         if "i" in other:
-            if c["p"] < other["p"] < c["p"] + len(c["c"]):
-                offset = other["p"] - c["p"]
-                text = c["c"][:offset] + other["i"] + c["c"][offset:]
-                _append(dest, {"c": text, "p": c["p"], "t": c.get("t")})
+            if component["p"] < other["p"] < component["p"] + len(component["c"]):
+                offset = other["p"] - component["p"]
+                text = (
+                    component["c"][:offset]
+                    + other["i"]
+                    + component["c"][offset:]
+                )
+                _append(
+                    dest, {"c": text, "p": component["p"], "t": component.get("t")}
+                )
             else:
-                _append(dest, {"c": c["c"], "p": transform_position(c["p"], other, True),
-                               "t": c.get("t")})
+                _append(
+                    dest,
+                    {
+                        "c": component["c"],
+                        "p": transform_position(component["p"], other, True),
+                        "t": component.get("t"),
+                    },
+                )
         elif "d" in other:
-            c_end, o_end = c["p"] + len(c["c"]), other["p"] + len(other["d"])
-            if c["p"] >= o_end:
-                _append(dest, {"c": c["c"], "p": c["p"] - len(other["d"]), "t": c.get("t")})
+            c_end = component["p"] + len(component["c"])
+            o_end = other["p"] + len(other["d"])
+            if component["p"] >= o_end:
+                _append(
+                    dest,
+                    {
+                        "c": component["c"],
+                        "p": component["p"] - len(other["d"]),
+                        "t": component.get("t"),
+                    },
+                )
             elif c_end <= other["p"]:
-                _append(dest, c)
+                _append(dest, component)
             else:
-                kept = c["c"][: other["p"] - c["p"]] if c["p"] < other["p"] else ""
+                kept = (
+                    component["c"][: other["p"] - component["p"]]
+                    if component["p"] < other["p"]
+                    else ""
+                )
                 if c_end > o_end:
-                    kept += c["c"][o_end - c["p"]:]
-                _append(dest, {"c": kept, "p": transform_position(c["p"], other, False),
-                               "t": c.get("t")})
+                    kept += component["c"][o_end - component["p"] :]
+                _append(
+                    dest,
+                    {
+                        "c": kept,
+                        "p": transform_position(component["p"], other, False),
+                        "t": component.get("t"),
+                    },
+                )
         else:
-            _append(dest, c)
+            _append(dest, component)
 
 
 def transform_ops(
     left: list[dict], right: list[dict]
 ) -> tuple[list[dict], list[dict]]:
-    """ShareJS transformX: (left', right') so left∘right' == right∘left'.
+    """ShareJS ``transformX``: returns ``(left', right')`` satisfying TP1.
 
-    `left` is the op that wins ties (ours, as the server transforms it), `right`
-    the concurrent op that was applied first.
+    ``left`` wins ties (our in-flight op as transformed by the server), while
+    ``right`` is the concurrent op that was applied first.
     """
     new_right: list[dict] = []
-    for r in right:
-        component: dict | None = r
+    for right_component in right:
+        component: dict | None = right_component
         new_left: list[dict] = []
-        for k, c in enumerate(left):
+        for idx, left_component in enumerate(left):
             next_right: list[dict] = []
-            _transform_component(new_left, c, component, "left")
-            _transform_component(next_right, component, c, "right")
+            _transform_component(new_left, left_component, component, "left")
+            _transform_component(next_right, component, left_component, "right")
             if len(next_right) == 1:
                 component = next_right[0]
             elif not next_right:
-                for rest in left[k + 1:]:
+                for rest in left[idx + 1 :]:
                     _append(new_left, rest)
                 component = None
                 break
-            else:  # the right component split: recurse on the rest
-                rest_left, rest_right = transform_ops(left[k + 1:], next_right)
+            else:  # Right component split: recurse on remaining left ops.
+                rest_left, rest_right = transform_ops(left[idx + 1 :], next_right)
                 for rest in rest_left:
                     _append(new_left, rest)
                 for rest in rest_right:

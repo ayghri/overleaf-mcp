@@ -4,34 +4,57 @@ Layout (created on first use):
 
     $XDG_CONFIG_HOME/overleaf-mcp/            (default ~/.config/overleaf-mcp)
         config.toml            base_url, email, password (login-form prefill)
-        agents/<agent_id>.toml project_id (+ optional presence_name)
+        agents/<agent_id>.toml project_id
     $XDG_STATE_HOME/overleaf-mcp/             (default ~/.local/state/overleaf-mcp)
         auth/storage_state.json    session cookie (shared across agents)
         run/<agent_id>.json        live registry: agent_id -> project (+ pid)
         agents/<agent_id>.project  last runtime project selection
 
-Each running server is one agent, identified by --agent-id (or OVERLEAF_AGENT_ID);
-the server is project-agnostic and picks its project at runtime (select_project),
-optionally starting from a pinned default. Resolution precedence for a value:
-explicit arg > env var > agent file > global file > default. A pip/uvx install
-has no repo dir, so nothing is read from the
-working directory except an optional .env for local development.
+Each running server is one agent, identified by ``--agent-id`` (or
+``OVERLEAF_AGENT_ID``); the server is project-agnostic and picks its project at
+runtime (``select_project``), optionally starting from a pinned default.
+Resolution precedence: explicit arg > env var > agent file > global file >
+default.
 """
 
 import os
+import re
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-load_dotenv()  # convenience for local dev; absent in an installed deployment
+load_dotenv()  # Convenience for local dev; absent in an installed deployment.
 
 DEFAULT_BASE_URL = "https://www.overleaf.com"
+_AGENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+
+def validate_agent_id(agent_id: str) -> str:
+    """Validates an agent identifier so it is safe in file paths and markers.
+
+    Args:
+        agent_id: Candidate agent identifier.
+
+    Returns:
+        The validated agent identifier.
+
+    Raises:
+        ValueError: If ``agent_id`` contains path separators, whitespace, or
+            disallowed characters.
+    """
+    if not _AGENT_ID_RE.match(agent_id):
+        raise ValueError(
+            f"Invalid agent_id {agent_id!r}: must start with an alphanumeric "
+            "character and contain only ASCII letters, digits, '-' or '_' "
+            "(max 64 characters)."
+        )
+    return agent_id
 
 
 def config_dir() -> Path:
-    """Directory holding config.toml and agents/ (XDG config)."""
+    """Returns the XDG config directory holding ``config.toml`` and ``agents/``."""
     if override := os.environ.get("OVERLEAF_CONFIG_DIR"):
         return Path(override)
     base = os.environ.get("XDG_CONFIG_HOME") or (Path.home() / ".config")
@@ -39,7 +62,7 @@ def config_dir() -> Path:
 
 
 def state_dir() -> Path:
-    """Directory holding auth/, run/ and agents/ selections (XDG state)."""
+    """Returns the XDG state directory holding ``auth/``, ``run/``, and state."""
     if override := os.environ.get("OVERLEAF_STATE_DIR"):
         return Path(override)
     base = os.environ.get("XDG_STATE_HOME") or (
@@ -76,20 +99,23 @@ class Config:
         project_id: str | None = None,
         storage_state: str | None = None,
     ) -> "Config":
+        """Loads configuration using arg > env > agent file > global > default."""
         cfg_dir = config_dir()
         st_dir = state_dir()
         glob = _read_toml(cfg_dir / "config.toml")
 
-        agent_id = (
+        resolved_agent_id = (
             agent_id
             or os.environ.get("OVERLEAF_AGENT_ID")
-            or os.environ.get("OVERLEAF_BOT_ID")  # legacy name
+            or os.environ.get("OVERLEAF_BOT_ID")  # Legacy env name.
             or glob.get("default_agent")
             or ""
         )
+        if resolved_agent_id:
+            validate_agent_id(resolved_agent_id)
         agent = (
-            _read_toml(cfg_dir / "agents" / f"{agent_id}.toml")
-            if agent_id
+            _read_toml(cfg_dir / "agents" / f"{resolved_agent_id}.toml")
+            if resolved_agent_id
             else {}
         )
 
@@ -98,27 +124,29 @@ class Config:
             or glob.get("base_url")
             or DEFAULT_BASE_URL
         ).rstrip("/")
-        project_id = (
+        resolved_project_id = (
             project_id
             or os.environ.get("OVERLEAF_PROJECT_ID")
             or agent.get("project_id")
             or ""
         )
-        storage_state = Path(
+        resolved_storage = Path(
             storage_state
             or os.environ.get("OVERLEAF_STORAGE_STATE")
             or glob.get("storage_state")
-            or (st_dir / "auth" / "storage_state.json")  # XDG default fallback
+            or (st_dir / "auth" / "storage_state.json")
         )
         return cls(
             base_url=base_url,
             email=os.environ.get("OVERLEAF_EMAIL") or glob.get("email") or "",
-            password=os.environ.get("OVERLEAF_PASSWORD")
-            or glob.get("password")
-            or "",
-            project_id=project_id,
-            agent_id=agent_id,
+            password=(
+                os.environ.get("OVERLEAF_PASSWORD")
+                or glob.get("password")
+                or ""
+            ),
+            project_id=resolved_project_id,
+            agent_id=resolved_agent_id,
             config_dir=cfg_dir,
             state_dir=st_dir,
-            storage_state=storage_state,
+            storage_state=resolved_storage,
         )
